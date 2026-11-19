@@ -17,12 +17,18 @@ if(DEFINED LLAMA_WEBUI_HF_BUCKET)
     message(DEPRECATION "LLAMA_WEBUI_HF_BUCKET is deprecated, use LLAMA_UI_HF_BUCKET instead")
 endif()
 
-# Resolve HF asset version: explicit env var > derived from build number > unset
+# This fork embeds the UI of its upstream base (b11108): the build number of the fork's own history does not name a UI
+# release, and the download then falls back to "latest", whose asset layout ui-assets.cmake does not accept.
+set(LLAMA_UI_VERSION_PIN "b11108" CACHE STRING "UI release to embed (empty: derive it from the build number)")
+
+# Resolve HF asset version: explicit env var > pinned version > derived from build number > unset
 if(DEFINED ENV{HF_WEBUI_VERSION})
     set(HF_UI_VERSION "$ENV{HF_WEBUI_VERSION}")
     message(DEPRECATION "HF_WEBUI_VERSION env var is deprecated, use HF_UI_VERSION instead")
 elseif(DEFINED ENV{HF_UI_VERSION})
     set(HF_UI_VERSION "$ENV{HF_UI_VERSION}")
+elseif(NOT "${LLAMA_UI_VERSION_PIN}" STREQUAL "")
+    set(HF_UI_VERSION "${LLAMA_UI_VERSION_PIN}")
 elseif(DEFINED LLAMA_BUILD_NUMBER)
     set(HF_UI_VERSION "b${LLAMA_BUILD_NUMBER}")
 else()
