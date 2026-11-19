@@ -1372,6 +1372,8 @@ void llm_graph_result::reset() {
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
+    t_topk_ids    = nullptr;
+    t_topk_vals   = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -1441,6 +1443,10 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
     }
     if (t_h_nextn != nullptr) {
         ggml_set_output(t_h_nextn);
+    }
+    if (t_topk_ids != nullptr) {
+        ggml_set_output(t_topk_ids);
+        ggml_set_output(t_topk_vals);
     }
     {
         const auto & embeddings_layer_inp = params.cparams.embeddings_layer_inp;
@@ -4043,6 +4049,31 @@ void llm_graph_context::build_pooling(
     res->t_embd_pooled = cur;
 
     ggml_build_forward_expand(gf, cur);
+}
+
+void llm_graph_context::build_logits_topk() const {
+    if (cparams.logits_topk <= 0 || res->t_logits == nullptr || res->t_logits_lo != nullptr || !samplers.empty()) {
+        return;
+    }
+    ggml_tensor * lg = res->t_logits; // [n_vocab, n_outputs]
+    const int64_t nv    = lg->ne[0];
+    const int64_t n_out = lg->ne[1];
+    const int64_t parts = cparams.logits_topk_parts > 1 && nv % cparams.logits_topk_parts == 0 ? cparams.logits_topk_parts : 1;
+    const int64_t k     = std::min<int64_t>(cparams.logits_topk, nv/parts);
+    if (n_out == 0 || !ggml_is_contiguous(lg)) {
+        return;
+    }
+    // with -sm tensor the head's rows (the vocabulary) are split evenly over the devices: viewing each row as
+    // [nv/parts, parts] makes every part one device's slice, so the top-k and the gather run on each device on its own
+    ggml_tensor * l3   = ggml_reshape_3d(ctx0, lg, nv/parts, parts, n_out);
+    ggml_tensor * ids  = ggml_top_k(ctx0, l3, (int) k);
+    ggml_tensor * vals = ggml_get_rows(ctx0, ggml_reshape_4d(ctx0, l3, 1, nv/parts, parts, n_out), ids);
+    ggml_set_name(ids,  "logits_topk_ids");
+    ggml_set_name(vals, "logits_topk_vals");
+    ggml_build_forward_expand(gf, ids);
+    ggml_build_forward_expand(gf, vals);
+    res->t_topk_ids  = ids;
+    res->t_topk_vals = vals;
 }
 
 void llm_graph_context::build_sampling() const {

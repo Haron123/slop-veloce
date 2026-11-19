@@ -1592,6 +1592,9 @@ static spec_mtp_timing g_spec_t;
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
+    // the draft top-k comes from the devices (llama_set_logits_topk, LLAMA_MTP_GPU_TOPK)
+    bool gpu_topk = false;
+
     // adaptive draft length (LLAMA_SPEC_MTP_ADAPTIVE=1), one controller per sequence
     bool adaptive = false;
     std::vector<common_mtp_length_controller> len_ctl;
@@ -1728,6 +1731,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ false);
         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
+
+        // LLAMA_MTP_GPU_TOPK (default 1, -sm tensor without backend sampling): the drafter's top-k runs on the devices,
+        // each on its vocab slice, and only 16 candidates per slice come back instead of the whole logits row (saves the
+        // ~1 MB copy and the host scan per draft token)
+        {
+            static const bool env_on = [] { const char * e = getenv("LLAMA_MTP_GPU_TOPK"); return !e || atoi(e) != 0; }();
+            static const bool fast_sample_on = [] { const char * e = getenv("LLAMA_MTP_FAST_SAMPLE"); return !e || atoi(e) != 0; }();
+            const int32_t parts = llama_model_n_split_devices(llama_get_model(ctx_dft));
+            bool no_backend = true;
+            for (auto * c : backend_chains) {
+                no_backend = no_backend && c == nullptr;
+            }
+            if (env_on && fast_sample_on && parts > 1 && no_backend) {
+                llama_set_logits_topk(ctx_dft, 16, parts, /*only*/ true);
+                gpu_topk = true;
+            }
+        }
 
         char arch[64] = {0};
         llama_model_meta_val_str(llama_get_model(ctx_dft), "general.architecture", arch, sizeof(arch));
@@ -2269,6 +2289,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 float       p_0 = 0.0f;
                 // not with a backend (GPU) sampler for this sequence: the raw logits are then not copied out (layer split
                 // offloads the draft top-k; -sm tensor cannot), and the sampler path reads the backend's result
+                if (gpu_topk && backend_chains[seq_id] == nullptr) {
+                    // LLAMA_MTP_GPU_TOPK: the top 10 came from the device (llama_set_logits_topk); the same id and p as
+                    // the scan below
+                    constexpr int TK = 10;
+                    float tv[TK]; int32_t ti[TK];
+                    const int32_t nt = llama_get_logits_topk_ith(ctx_dft, i_last[seq_id], ti, tv, TK);
+                    GGML_ASSERT(nt > 0 && "MTP draft: no top-k candidates");
+                    float sum = 0.0f;
+                    for (int k = 0; k < nt; ++k) { sum += expf(tv[k] - tv[0]); }
+                    id  = ti[0];
+                    p_0 = 1.0f/sum;
+                } else
                 if (fast_sample && backend_chains[seq_id] == nullptr) {
                     const float * lg = llama_get_logits_ith(ctx_dft, i_last[seq_id]);
                     const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_dft)));

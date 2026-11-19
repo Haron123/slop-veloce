@@ -995,6 +995,18 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state_im
         if (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_0 && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
             return src_ss[0];
         }
+        // rows gathered per batch entry, split along the batch dimension (src0 dim 2/3 with the ids' dim 1/2, e.g. the
+        // per-device top-k of a vocab-split logits row, llama_set_logits_topk): every device gathers its own entries
+        if ((src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_2 && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_1) ||
+            (src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_3 && src_ss[1].axis == GGML_BACKEND_SPLIT_AXIS_2)) {
+            bool same = src_ss[0].n_segments == 1 && src_ss[1].n_segments == 1;
+            for (size_t j = 0; same && j < n_bufs; j++) {
+                same = src_ss[0].ne[j] == src_ss[1].ne[j];
+            }
+            if (same) {
+                return src_ss[0];
+            }
+        }
         return handle_generic(src_ss, /*scalar_only =*/ true);
     };
 

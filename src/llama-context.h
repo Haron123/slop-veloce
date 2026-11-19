@@ -83,6 +83,10 @@ struct llama_context {
     float * get_logits();
     float * get_logits_ith(int32_t i);
 
+    // device-side logits top-k (cparams.logits_topk), see llama_set_logits_topk
+    void    set_logits_topk(int32_t k, int32_t parts, bool only);
+    int32_t get_logits_topk_ith(int32_t i, int32_t * ids, float * vals, int32_t k_max);
+
     float * get_embeddings();
     float * get_embeddings_ith(int32_t i);
     float * get_embeddings_seq(llama_seq_id seq_id);
@@ -306,6 +310,17 @@ private:
     // populated only when cparams.embeddings_nextn is enabled and the model graph
     // sets llm_graph_result::t_h_nextn
     buffer_view<float> embd_nextn = {nullptr, 0};
+
+    // the last decode's top-k candidates per output row: [row][part][k] ids (local to the part) and logits, in a pinned
+    // host buffer (an async device copy into pageable memory waits for the stream)
+    struct {
+        ggml_backend_buffer_ptr buf;
+        int32_t * ids  = nullptr;
+        float   * vals = nullptr;
+        size_t    cap  = 0; // entries
+        int32_t k = 0, parts = 1;
+        int64_t part_n = 0;
+    } topk;
 
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true

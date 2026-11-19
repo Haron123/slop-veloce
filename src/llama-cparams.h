@@ -35,6 +35,11 @@ struct llama_cparams {
     bool embeddings;
     bool embeddings_nextn;        // also extract the hidden state before the final output norm
     bool embeddings_nextn_masked; // extract for only rows where batch.logits != 0
+    // logits top-k on the device (llama_set_logits_topk): each output row's K largest logits per vocab part (halves
+    // parts: the tensor-split devices' vocab slices), ids and values copied out instead of / besides the full row
+    int32_t logits_topk        = 0;
+    int32_t logits_topk_parts  = 1;
+    bool    logits_topk_only   = false;
     bool causal_attn;
     bool offload_kqv;
     bool flash_attn;

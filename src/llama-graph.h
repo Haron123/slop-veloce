@@ -950,6 +950,8 @@ public:
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_topk_ids    = nullptr; // [K, parts, n_outputs] I32: per vocab part, ids local to the part
+    ggml_tensor * t_topk_vals   = nullptr; // [1, K, parts, n_outputs] F32: the matching logits
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1413,6 +1415,9 @@ struct llm_graph_context {
     //
 
     void build_sampling() const;
+
+    // cparams.logits_topk: the K largest logits of every output row, per vocab part (see llama_set_logits_topk)
+    void build_logits_topk() const;
 
     //
     // dense (out)

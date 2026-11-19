@@ -124,6 +124,9 @@ llama_context::llama_context(
     cparams.embeddings              = params.embeddings;
     cparams.embeddings_nextn        = false;
     cparams.embeddings_nextn_masked = false;
+    cparams.logits_topk             = 0;
+    cparams.logits_topk_parts       = 1;
+    cparams.logits_topk_only        = false;
     cparams.offload_kqv             = params.offload_kqv;
     cparams.no_perf                 = params.no_perf;
     cparams.warmup                  = false;
@@ -1429,6 +1432,54 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
     cparams.embeddings_nextn_masked = masked;
 }
 
+void llama_context::set_logits_topk(int32_t k, int32_t parts, bool only) {
+    k     = std::max(0, k);
+    parts = std::max(1, parts);
+    if (cparams.logits_topk == k && cparams.logits_topk_parts == parts && cparams.logits_topk_only == only) {
+        return;
+    }
+    cparams.logits_topk       = k;
+    cparams.logits_topk_parts = parts;
+    cparams.logits_topk_only  = only && k > 0;
+    sched_need_reserve = true; // the graphs gain or lose the top-k nodes
+}
+
+int32_t llama_context::get_logits_topk_ith(int32_t i, int32_t * ids, float * vals, int32_t k_max) {
+    output_reorder();
+    if (topk.cap == 0 || topk.k <= 0) {
+        return 0;
+    }
+    int64_t j = -1;
+    try {
+        j = output_resolve_row(i);
+    } catch (const std::exception & err) {
+        LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
+        return 0;
+    }
+    const int64_t per_row = (int64_t) topk.k*topk.parts;
+    if ((j + 1)*per_row > (int64_t) topk.cap) {
+        return 0;
+    }
+    // merge the parts' candidates: larger logit first, equal logits by the lower id (as a scan of the full row)
+    thread_local std::vector<std::pair<float, int32_t>> cand;
+    cand.clear();
+    for (int64_t p = 0; p < topk.parts; ++p) {
+        for (int64_t q = 0; q < topk.k; ++q) {
+            const int64_t o = j*per_row + p*topk.k + q;
+            cand.emplace_back(topk.vals[o], (int32_t) (topk.ids[o] + p*topk.part_n));
+        }
+    }
+    const int32_t n = std::min<int32_t>(k_max, (int32_t) cand.size());
+    std::partial_sort(cand.begin(), cand.begin() + n, cand.end(), [](const auto & a, const auto & b) {
+        return a.first > b.first || (a.first == b.first && a.second < b.second);
+    });
+    for (int32_t q = 0; q < n; ++q) {
+        vals[q] = cand[q].first;
+        ids[q]  = cand[q].second;
+    }
+    return n;
+}
+
 void llama_context::set_embeddings_layer_inp(uint32_t lid, bool enable) {
     LLAMA_LOG_DEBUG("%s: lid = %d, enable = %d\n", __func__, lid, enable);
 
@@ -2342,6 +2393,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
                         ggml_backend_tensor_get_async(backend_lo,  t_lo,     logits_out + r*n_vocab,        r*n_lo*sizeof(float), n_lo*sizeof(float));
                         ggml_backend_tensor_get_async(backend_res, t_logits, logits_out + r*n_vocab + n_lo, r*n_hi*sizeof(float), n_hi*sizeof(float));
                     }
+                } else if (cparams.logits_topk_only && res->t_topk_ids != nullptr) {
+                    // llama_set_logits_topk(only): the caller reads the top-k candidates, the full rows stay on the device
                 } else if (t_logits->ne[0] < n_vocab) {
                     // a reduced-vocabulary head (MTP draft vocabulary): the first ne[0] ids per row, the rest -inf
                     const int64_t nv = t_logits->ne[0];
@@ -2354,6 +2407,37 @@ int llama_context::decode(const llama_batch & batch_inp) {
                     ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
                 }
             }
+        }
+
+        // extract the device-side logits top-k (llama_set_logits_topk)
+        if (res->t_topk_ids != nullptr && n_outputs > 0) {
+            ggml_tensor * t_ids  = res->t_topk_ids;
+            ggml_tensor * t_vals = res->t_topk_vals;
+            const int64_t per_row = t_ids->ne[0]*t_ids->ne[1];
+            GGML_ASSERT(t_ids->ne[2] == n_outputs && ggml_nelements(t_vals) == per_row*n_outputs);
+            const size_t need = (size_t) (n_outputs_prev + n_outputs)*per_row;
+            if (topk.cap < need) {
+                synchronize(); // no async copy into the old storage may still be in flight
+                const size_t cap = std::max(need, (size_t) n_outputs_all*per_row);
+                auto * output_dev = model.dev_output();
+                auto * buft = output_dev ? ggml_backend_dev_host_buffer_type(output_dev) : nullptr;
+                if (buft == nullptr) {
+                    buft = ggml_backend_cpu_buffer_type();
+                }
+                topk.buf.reset(ggml_backend_buft_alloc_buffer(buft, cap*(sizeof(int32_t) + sizeof(float))));
+                GGML_ASSERT(topk.buf && "failed to allocate the logits top-k buffer");
+                topk.ids  = (int32_t *) ggml_backend_buffer_get_base(topk.buf.get());
+                topk.vals = (float *) (topk.ids + cap);
+                topk.cap  = cap;
+            }
+            topk.k      = (int32_t) t_ids->ne[0];
+            topk.parts  = (int32_t) t_ids->ne[1];
+            topk.part_n = t_logits ? t_logits->ne[0]/t_ids->ne[1] : 0;
+            ggml_backend_t backend_ids  = ggml_backend_sched_get_tensor_backend(sched.get(), t_ids);
+            ggml_backend_t backend_vals = ggml_backend_sched_get_tensor_backend(sched.get(), t_vals);
+            GGML_ASSERT(backend_ids != nullptr && backend_vals != nullptr);
+            ggml_backend_tensor_get_async(backend_ids,  t_ids,  topk.ids  + n_outputs_prev*per_row, 0, ggml_nbytes(t_ids));
+            ggml_backend_tensor_get_async(backend_vals, t_vals, topk.vals + n_outputs_prev*per_row, 0, ggml_nbytes(t_vals));
         }
 
         // extract embeddings
@@ -2755,6 +2839,16 @@ void llama_context::output_reorder() {
         if (embd.size > 0) {
             for (uint64_t k = 0; k < n_embd_out; k++) {
                 std::swap(embd.data[i0*n_embd_out + k], embd.data[i1*n_embd_out + k]);
+            }
+        }
+
+        if (topk.cap > 0) {
+            const uint64_t per_row = (uint64_t) topk.k*topk.parts;
+            if ((i1 + 1)*per_row <= topk.cap && (i0 + 1)*per_row <= topk.cap) {
+                for (uint64_t k = 0; k < per_row; k++) {
+                    std::swap(topk.ids [i0*per_row + k], topk.ids [i1*per_row + k]);
+                    std::swap(topk.vals[i0*per_row + k], topk.vals[i1*per_row + k]);
+                }
             }
         }
 
@@ -4608,6 +4702,32 @@ void llama_set_embeddings_nextn(llama_context * ctx, bool value, bool masked) {
 
 void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
     ctx->set_embeddings_layer_inp(lid, value);
+}
+
+void llama_set_logits_topk(llama_context * ctx, int32_t k, int32_t parts, bool only) {
+    ctx->set_logits_topk(k, parts, only);
+}
+
+int32_t llama_get_logits_topk_ith(llama_context * ctx, int32_t i, int32_t * ids, float * vals, int32_t k_max) {
+    ctx->synchronize();
+    return ctx->get_logits_topk_ith(i, ids, vals, k_max);
+}
+
+int32_t llama_model_n_split_devices(const llama_model * model) {
+    if (model->split_mode() != LLAMA_SPLIT_MODE_TENSOR) {
+        return 1;
+    }
+    const size_t n = std::max<size_t>(1, model->get_split_state_ud.n_devices);
+    // an uneven -ts split does not cut the vocabulary into equal slices: report 0 (no per-slice view)
+    const float * ts = model->tensor_split();
+    if (ts != nullptr) {
+        for (size_t j = 1; j < n; ++j) {
+            if (ts[j] != ts[0]) {
+                return 0;
+            }
+        }
+    }
+    return (int32_t) n;
 }
 
 void llama_set_nextn_layer_offset(llama_context * ctx, int32_t offset) {
