@@ -396,6 +396,7 @@ private:
         llm_graph_result *                   active   = nullptr;
         bool                                 primary  = false; // holds the scheduler sched_reserve() set up
         uint64_t                             last_use = 0;
+        int                                  meta_slot = -1;   // its tensor-parallel graph slot (GGML_META_SLOTS)
     };
     std::vector<graph_slot> gslots; // the slots not in use
     bool     graph_cache2   = false;
@@ -403,6 +404,9 @@ private:
     bool     cur_primary    = true; // the slot in use holds the reserved scheduler
     uint64_t cur_last_use   = 0;
     uint64_t gslot_clock    = 0;
+    int      cur_meta_slot  = -1;   // the slot in use's tensor-parallel graph slot, -1: GGML_META_SLOTS off
+    std::vector<int> free_meta_slots;
+    int  meta_slot_new();
     void graph_slot_swap(size_t k);
     void graph_cache2_reset();
 

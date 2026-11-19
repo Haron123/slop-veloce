@@ -6,6 +6,7 @@
 #include "ggml-cpp.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <condition_variable>
@@ -448,6 +449,55 @@ static ggml_backend_buffer_type_t ggml_backend_meta_device_get_host_buffer_type(
 //
 
 // Container to hold the tensor slices per simple ggml backend buffer.
+// graph slots (see ggml_backend_meta_set_graph_slot)
+static int g_meta_graph_slot = 0;
+
+bool ggml_backend_meta_slots_enabled(void) {
+    static const bool on = [] { const char * e = getenv("GGML_META_SLOTS"); return !e || atoi(e) != 0; }();
+    return on;
+}
+
+void ggml_backend_meta_set_graph_slot(int slot) {
+    GGML_ASSERT(slot >= 0 && slot < GGML_META_MAX_SLOTS);
+    g_meta_graph_slot = slot;
+}
+
+struct ggml_backend_meta_buffer_context;
+static std::mutex                                     g_meta_bufs_mutex;
+static std::set<ggml_backend_meta_buffer_context *> g_meta_bufs; // live meta buffers (graph slot resets)
+static bool                                           g_meta_slot_used[GGML_META_MAX_SLOTS] = {};
+static void ggml_backend_meta_buffer_reset_slot(ggml_backend_meta_buffer_context * buf_ctx, int slot);
+
+int ggml_backend_meta_alloc_graph_slot(void) {
+    std::lock_guard<std::mutex> lock(g_meta_bufs_mutex);
+    for (int k = 0; k < GGML_META_MAX_SLOTS; ++k) {
+        if (!g_meta_slot_used[k]) {
+            g_meta_slot_used[k] = true;
+            return k;
+        }
+    }
+    return -1;
+}
+
+void ggml_backend_meta_free_graph_slot(int slot) {
+    if (slot < 0 || slot >= GGML_META_MAX_SLOTS) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_meta_bufs_mutex);
+    for (ggml_backend_meta_buffer_context * b : g_meta_bufs) {
+        ggml_backend_meta_buffer_reset_slot(b, slot);
+    }
+    g_meta_slot_used[slot] = false;
+}
+
+void ggml_backend_meta_reset_graph_slot(int slot) {
+    GGML_ASSERT(slot >= 0 && slot < GGML_META_MAX_SLOTS);
+    std::lock_guard<std::mutex> lock(g_meta_bufs_mutex);
+    for (ggml_backend_meta_buffer_context * b : g_meta_bufs) {
+        ggml_backend_meta_buffer_reset_slot(b, slot);
+    }
+}
+
 struct ggml_backend_meta_simple_tensor_container {
     std::vector<ggml_context_ptr> ctxs;
     std::map<const ggml_tensor *, std::vector<ggml_tensor *>> simple_tensors;
@@ -470,10 +520,21 @@ struct ggml_backend_meta_buffer_context {
     // Long-term: tie the lifetime of external views to the meta backend executing the graph instead,
     //     currently not possible due to graph-external operations in the backend scheduler.
     ggml_backend_meta_simple_tensor_container stc_static;
-    ggml_backend_meta_simple_tensor_container stc_compute[2];
+    // [0], [1]: the rotating pair; with graph slots (GGML_META_SLOTS) slot k uses [k] (created on first use)
+    ggml_backend_meta_simple_tensor_container stc_compute[GGML_META_MAX_SLOTS];
     int stc_compute_index      = 0;
     int stc_compute_index_next = 0;
     std::vector<ggml_backend_buffer_ptr> bufs;
+    ggml_init_params stc_params   = {};
+    int              stc_n_simple = 0;
+
+    // the container of a graph slot, created on first use like the rotating pair
+    ggml_backend_meta_simple_tensor_container & slot_container(int k) {
+        if (stc_compute[k].ctxs.empty() && stc_n_simple > 0) {
+            stc_compute[k] = ggml_backend_meta_simple_tensor_container(stc_params, stc_n_simple);
+        }
+        return stc_compute[k];
+    }
 
     // FIXME
     // The size of the split state cache is unbounded and can theoretically grow infinitely large.
@@ -488,7 +549,17 @@ struct ggml_backend_meta_buffer_context {
             ggml_backend_meta_simple_tensor_container & stc_compute_0,
             ggml_backend_meta_simple_tensor_container & stc_compute_1,
             const std::vector<ggml_backend_buffer_t> & bufs)
-            : stc_static(std::move(stc_static)), stc_compute{std::move(stc_compute_0), std::move(stc_compute_1)} {
+            : stc_static(std::move(stc_static)) {
+        if (!stc_compute_0.ctxs.empty()) {
+            stc_n_simple = (int) stc_compute_0.ctxs.size();
+            stc_params   = { ggml_get_mem_size(stc_compute_0.ctxs[0].get()), nullptr, true };
+        }
+        stc_compute[0] = std::move(stc_compute_0);
+        stc_compute[1] = std::move(stc_compute_1);
+        {
+            std::lock_guard<std::mutex> lock(g_meta_bufs_mutex);
+            g_meta_bufs.insert(this);
+        }
         this->bufs.reserve(bufs.size());
         for (ggml_backend_buffer_t buf : bufs) {
             this->bufs.emplace_back(buf);
@@ -503,7 +574,20 @@ struct ggml_backend_meta_buffer_context {
         }
         return stc_compute[stc_compute_index];
     }
+
+    ~ggml_backend_meta_buffer_context() {
+        std::lock_guard<std::mutex> lock(g_meta_bufs_mutex);
+        g_meta_bufs.erase(this);
+    }
 };
+
+static void ggml_backend_meta_buffer_reset_slot(ggml_backend_meta_buffer_context * buf_ctx, int slot) {
+    ggml_backend_meta_simple_tensor_container & stc = buf_ctx->stc_compute[slot];
+    for (ggml_context_ptr & ctx : stc.ctxs) {
+        ggml_reset(ctx.get());
+    }
+    stc.simple_tensors.clear();
+}
 
 static void ggml_backend_meta_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
@@ -1494,7 +1578,12 @@ static enum ggml_status ggml_backend_meta_buffer_init_tensor_impl(ggml_backend_m
 static enum ggml_status ggml_backend_meta_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
     GGML_ASSERT(ggml_backend_buffer_is_meta(buffer));
     ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buffer->context;
-    buf_ctx->stc_compute_index = buf_ctx->stc_compute_index_next;
+    if (ggml_backend_meta_slots_enabled()) {
+        buf_ctx->slot_container(g_meta_graph_slot);
+        buf_ctx->stc_compute_index = g_meta_graph_slot;
+    } else {
+        buf_ctx->stc_compute_index = buf_ctx->stc_compute_index_next;
+    }
     return ggml_backend_meta_buffer_init_tensor_impl(buf_ctx->get_simple_tensor_container(tensor), tensor);
 }
 
@@ -2180,6 +2269,49 @@ struct ggml_backend_meta_context {
     std::vector<ggml_cgraph *>           chain_cgs;
     std::vector<ggml_tensor *>           chain_ars;
 
+    // graph slots (GGML_META_SLOTS, default 1): the per-graph state above (uid, subgraphs, per-device nodes and their graph
+    // objects) of the slots not in use, parked here; the slot in use lives in the members
+    struct slot_state {
+        ggml_context_ptr                         ctx;
+        int                                      max_nnodes    = 0;
+        size_t                                   max_subgraphs = 0;
+        size_t                                   n_subgraphs   = 0;
+        uint64_t                                 uid           = 0;
+        std::vector<ggml_cgraph *>               cgraphs_aux;
+        std::vector<ggml_tensor *>               nodes_aux;
+        std::vector<std::vector<cgraph_config>>  cgraphs;
+        std::vector<std::vector<ggml_tensor *>>  nodes;
+        std::vector<ggml_backend_buffer_t>       used_bufs;
+    };
+    slot_state                         slot_store[GGML_META_MAX_SLOTS];
+    int                                cur_slot = 0;
+    std::vector<ggml_backend_buffer_t> used_bufs; // of the slot in use
+
+    void slot_park_load(int s) {
+        if (s == cur_slot) {
+            return;
+        }
+        auto exch = [this](slot_state & st) {
+            std::swap(ctx, st.ctx);
+            std::swap(max_nnodes, st.max_nnodes);
+            std::swap(max_subgraphs, st.max_subgraphs);
+            std::swap(n_subgraphs, st.n_subgraphs);
+            std::swap(uid, st.uid);
+            std::swap(cgraphs_aux, st.cgraphs_aux);
+            std::swap(nodes_aux, st.nodes_aux);
+            std::swap(used_bufs, st.used_bufs);
+            st.cgraphs.resize(backend_configs.size());
+            st.nodes.resize(backend_configs.size());
+            for (size_t j = 0; j < backend_configs.size(); ++j) {
+                std::swap(backend_configs[j].cgraphs, st.cgraphs[j]);
+                std::swap(backend_configs[j].nodes, st.nodes[j]);
+            }
+        };
+        exch(slot_store[cur_slot]); // park the slot in use (its store entry is empty while it is in use)
+        exch(slot_store[s]);        // load s
+        cur_slot = s;
+    }
+
     ggml_backend_meta_context(ggml_backend_dev_t meta_dev, const char * params) {
         const size_t n_devs = ggml_backend_meta_dev_n_devs(meta_dev);
         n_reduce_steps = std::ceil(std::log2(n_devs));
@@ -2595,8 +2727,20 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     // hand the staged host inputs of this step to the simple backends (one scatter kernel each, before the graphs)
     ggml_backend_meta_flush_blob(backend);
 
+    const bool slots = ggml_backend_meta_slots_enabled();
+    const int  slot  = g_meta_graph_slot;
+    if (slots) {
+        backend_ctx->slot_park_load(slot);
+    }
+
     // If the previous cgraph had a defined UID it can be used to skip rebuilding the subgraphs per simple backend.
     const bool needs_rebuild = (cgraph->uid == 0) || (cgraph->uid != backend_ctx->uid);
+    if (slots && !needs_rebuild) {
+        // the slot's per-device tensors are in its own containers
+        for (ggml_backend_buffer_t buf : backend_ctx->used_bufs) {
+            ((ggml_backend_meta_buffer_context *) buf->context)->stc_compute_index = slot;
+        }
+    }
 
     // GGML_META_REBUILD_STATS=N: every N graph computes, print how many needed a subgraph rebuild and their host time
     static const int rb_stats = [] { const char * e = getenv("GGML_META_REBUILD_STATS"); return e ? atoi(e) : 0; }();
@@ -2639,6 +2783,18 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
             if (ggml_backend_buffer_is_meta(cgraph->nodes[i]->buffer)) {
                 used_buffers.emplace(cgraph->nodes[i]->buffer);
             }
+        }
+        if (slots) {
+            // slot mode: the slot's containers were reset before its graph was allocated (llama_context); views
+            // missing there are registered again below
+            backend_ctx->used_bufs.assign(used_buffers.begin(), used_buffers.end());
+            for (ggml_backend_buffer_t buf : used_buffers) {
+                ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buf->context;
+                buf_ctx->slot_container(slot);
+                buf_ctx->stc_compute_index      = slot;
+                buf_ctx->stc_compute_index_next = slot;
+            }
+            used_buffers.clear();
         }
         for (ggml_backend_buffer_t buf : used_buffers) {
             ggml_backend_meta_buffer_context * buf_ctx = (ggml_backend_meta_buffer_context *) buf->context;

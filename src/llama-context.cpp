@@ -590,6 +590,15 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    // return the tensor-parallel graph slots (GGML_META_SLOTS) to the pool
+    ggml_backend_meta_free_graph_slot(cur_meta_slot);
+    for (auto & g : gslots) {
+        ggml_backend_meta_free_graph_slot(g.meta_slot);
+    }
+    for (int k : free_meta_slots) {
+        ggml_backend_meta_free_graph_slot(k);
+    }
+
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.hparams.no_alloc && !opt_ctx) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -692,8 +701,25 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     }
 }
 
+int llama_context::meta_slot_new() {
+    if (!ggml_backend_meta_slots_enabled()) {
+        return -1;
+    }
+    if (!free_meta_slots.empty()) {
+        const int k = free_meta_slots.back();
+        free_meta_slots.pop_back();
+        return k;
+    }
+    const int k = ggml_backend_meta_alloc_graph_slot();
+    if (k < 0) {
+        throw std::runtime_error("GGML_META_SLOTS: out of tensor-parallel graph slots (lower LLAMA_GRAPH_CACHE_N)");
+    }
+    return k;
+}
+
 void llama_context::graph_slot_swap(size_t k) {
     graph_slot & g = gslots[k];
+    std::swap(cur_meta_slot, g.meta_slot);
     std::swap(sched, g.sched);
     std::swap(gf_res_prev, g.res);
     std::swap(gf_res_prev_active, g.active);
@@ -738,8 +764,16 @@ void llama_context::sched_reserve() {
     for (auto & res : gf_res_prev) {
         res.reset();
     }
+    for (auto & g : gslots) {
+        if (g.meta_slot >= 0) {
+            free_meta_slots.push_back(g.meta_slot);
+        }
+    }
     gslots.clear();
     cur_primary = true;
+    if (cur_meta_slot < 0) {
+        cur_meta_slot = meta_slot_new();
+    }
     gf_res_reserve.reset(new llm_graph_result(max_nodes));
     gf_res_prev_active = nullptr;
 
@@ -1643,6 +1677,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 gslots.emplace_back();
                 gslots.back().sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
                         gf_res_reserve->get_max_nodes(), cparams.pipeline_parallel, cparams.op_offload));
+                gslots.back().meta_slot = meta_slot_new();
                 pick = gslots.size() - 1;
             } else {
                 for (size_t k = 0; k < gslots.size(); ++k) {
@@ -1661,6 +1696,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gparams = graph_params(res, ubatch, mctx, gtype);
     }
     cur_last_use = ++gslot_clock;
+    if (cur_meta_slot >= 0) {
+        ggml_backend_meta_set_graph_slot(cur_meta_slot);
+    }
 
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
@@ -1699,6 +1737,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         const int64_t ta0 = g_dec_t.on || g_ub_t.on ? ggml_time_us() : 0;
+        if (cur_meta_slot >= 0) {
+            // the slot's previous graph is gone: drop its per-device tensors before the new graph registers its own
+            ggml_backend_meta_reset_graph_slot(cur_meta_slot);
+        }
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
@@ -2909,6 +2951,10 @@ ggml_cgraph * llama_context::graph_reserve(
     llama_ubatch ubatch = balloc.ubatch_reserve(n_tokens/n_seqs, n_seqs);
 
     ubatch_prepare_reserve(ubatch, n_outputs, sampling.samplers, cparams.n_outputs_max_per_seq);
+
+    if (cur_meta_slot >= 0) {
+        ggml_backend_meta_set_graph_slot(cur_meta_slot);
+    }
 
     auto * res = gf_res_reserve.get();
 

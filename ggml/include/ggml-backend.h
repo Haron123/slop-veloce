@@ -414,6 +414,18 @@ extern "C" {
         ggml_backend_meta_simple_buffer_fn get_simple, void * ud);
     GGML_API bool                  ggml_backend_buft_is_meta(ggml_backend_buffer_type_t buft);
     GGML_API bool                  ggml_backend_buffer_is_meta(ggml_backend_buffer_t buf);
+    // graph slots (GGML_META_SLOTS, default 1; 0 restores the rotating pair): a context that keeps several graphs (llama_context's graph cache) tells the meta
+    // backend which one it is allocating / filling / computing; each slot keeps its own per-device tensors and
+    // subgraphs, so switching between cached graphs does not rebuild them. Slots 0 .. GGML_META_MAX_SLOTS-1.
+    // ids are global (one per cached graph of any context); reset_graph_slot drops a slot's per-device tensors in every
+    // meta buffer, call it before the slot's graph is allocated again.
+    #define GGML_META_MAX_SLOTS 16
+    GGML_API bool ggml_backend_meta_slots_enabled(void);
+    GGML_API int  ggml_backend_meta_alloc_graph_slot(void); // -1: none left
+    GGML_API void ggml_backend_meta_free_graph_slot(int slot); // back to the pool (its containers are reset)
+    GGML_API void ggml_backend_meta_set_graph_slot(int slot);
+    GGML_API void ggml_backend_meta_reset_graph_slot(int slot);
+
     GGML_API size_t                ggml_backend_meta_buffer_n_simple(ggml_backend_buffer_t buf);
     GGML_API ggml_backend_buffer_t ggml_backend_meta_buffer_get_simple(ggml_backend_buffer_t buf, size_t i);
     GGML_API struct ggml_context * ggml_backend_meta_buffer_get_simple_ctx(ggml_backend_buffer_t buf, size_t i);
