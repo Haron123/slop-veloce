@@ -2275,14 +2275,55 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     const int32_t nv = draft_vocab_env > 0 && draft_vocab_env < n_vocab ? (int32_t) draft_vocab_env : n_vocab;
                     constexpr int TK = 10;
                     float tv[TK]; int32_t ti[TK]; int nt = 0;
-                    for (int32_t v = 0; v < nv; ++v) {
-                        const float x = lg[v];
-                        if (nt == TK && x <= tv[TK - 1]) {
-                            continue;
+                    auto insert = [&](int32_t v0, int32_t v1) {
+                        for (int32_t v = v0; v < v1; ++v) {
+                            const float x = lg[v];
+                            if (nt == TK && x <= tv[TK - 1]) {
+                                continue;
+                            }
+                            int q = nt < TK ? nt++ : TK - 1;
+                            while (q > 0 && tv[q - 1] < x) { tv[q] = tv[q - 1]; ti[q] = ti[q - 1]; --q; }
+                            tv[q] = x; ti[q] = v;
                         }
-                        int q = nt < TK ? nt++ : TK - 1;
-                        while (q > 0 && tv[q - 1] < x) { tv[q] = tv[q - 1]; ti[q] = ti[q - 1]; --q; }
-                        tv[q] = x; ti[q] = v;
+                    };
+                    // LLAMA_MTP_FAST_SCAN (default 1): block maxima first; every top-10 value is >= the 10th largest
+                    // block maximum, so only blocks reaching it are scanned, in index order (the same top-10 list,
+                    // id and p_0 as the full scan, which =0 restores)
+                    static const bool fast_scan = [] { const char * e = getenv("LLAMA_MTP_FAST_SCAN"); return !e || atoi(e) != 0; }();
+                    constexpr int32_t BS = 256;
+                    const int32_t nblk = nv / BS;
+                    if (fast_scan && nblk >= 4*TK) {
+                        thread_local std::vector<float> bmax;
+                        bmax.resize(nblk);
+                        for (int32_t b = 0; b < nblk; ++b) {
+                            const float * p = lg + (size_t) b*BS;
+                            float m0 = p[0], m1 = p[1], m2 = p[2], m3 = p[3], m4 = p[4], m5 = p[5], m6 = p[6], m7 = p[7];
+                            for (int32_t k = 8; k < BS; k += 8) {
+                                m0 = std::max(m0, p[k + 0]); m1 = std::max(m1, p[k + 1]); m2 = std::max(m2, p[k + 2]); m3 = std::max(m3, p[k + 3]);
+                                m4 = std::max(m4, p[k + 4]); m5 = std::max(m5, p[k + 5]); m6 = std::max(m6, p[k + 6]); m7 = std::max(m7, p[k + 7]);
+                            }
+                            bmax[b] = std::max(std::max(std::max(m0, m1), std::max(m2, m3)), std::max(std::max(m4, m5), std::max(m6, m7)));
+                        }
+                        // the 10th largest block maximum
+                        float th[TK]; int nth = 0;
+                        for (int32_t b = 0; b < nblk; ++b) {
+                            const float x = bmax[b];
+                            if (nth == TK && x <= th[TK - 1]) {
+                                continue;
+                            }
+                            int q = nth < TK ? nth++ : TK - 1;
+                            while (q > 0 && th[q - 1] < x) { th[q] = th[q - 1]; --q; }
+                            th[q] = x;
+                        }
+                        const float thr = th[TK - 1];
+                        for (int32_t b = 0; b < nblk; ++b) {
+                            if (bmax[b] >= thr) {
+                                insert(b*BS, (b + 1)*BS);
+                            }
+                        }
+                        insert(nblk*BS, nv); // the tail
+                    } else {
+                        insert(0, nv);
                     }
                     float sum = 0.0f;
                     for (int k = 0; k < nt; ++k) { sum += expf(tv[k] - tv[0]); }
