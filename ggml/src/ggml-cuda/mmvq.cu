@@ -2421,9 +2421,15 @@ char * ggml_cuda_q8_1_activation(ggml_backend_cuda_context & ctx, const ggml_ten
     const int64_t q8_ne[4] = { ne10_padded, ne11, ne12, ne13 };
     const ggml_tensor * key = ggml_cuda_q8_cache_key(src1);
     if (q8_cache_env) {
+        // GGML_CUDA_Q8_CACHE_ROWS (default 1): the q8_1 copy is dense rows in row order whatever the 3D/4D split of the
+        // rows, so an entry with the same row length and row count serves (the MoE reads the shared expert's 2..4-token
+        // input as [n, 1, tokens], the HC up kernel stores it as [n, tokens])
+        static const bool rows_env = [] { const char * e = getenv("GGML_CUDA_Q8_CACHE_ROWS"); return !e || atoi(e) != 0; }();
+        const int64_t q8_rows = q8_ne[1]*q8_ne[2]*q8_ne[3];
         for (const auto & e : ctx.q8_cache) {
-            if (e.t == key && (any_type || e.type == (int) type_w) && e.ne[0] == q8_ne[0] && e.ne[1] == q8_ne[1] &&
-                    e.ne[2] == q8_ne[2] && e.ne[3] == q8_ne[3]) {
+            if (e.t == key && (any_type || e.type == (int) type_w) && e.ne[0] == q8_ne[0] &&
+                    ((e.ne[1] == q8_ne[1] && e.ne[2] == q8_ne[2] && e.ne[3] == q8_ne[3]) ||
+                     (rows_env && e.ne[1]*e.ne[2]*e.ne[3] == q8_rows))) {
                 ctx.q8_cache_hits++;
                 return e.buf->get();
             }
