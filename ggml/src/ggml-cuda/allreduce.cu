@@ -375,6 +375,11 @@ static __global__ void ggml_cuda_ar_p2p_kernel(
 // lockstep. seq[0] = AllReduces done, seq[1] = blocks finished in the current one (the last block advances seq[0], after
 // every block has read it). Own inbox / flags (separate from the host-token path above). Same arithmetic as that kernel
 // (own + peer), so the mirrored results stay bit identical.
+// GGML_CUDA_AR_WAIT_STATS=1 (debug, HIP): block 0 of every chain AllReduce adds the time it waited for the peer
+// (s_memrealtime, 100 MHz) to [small (<= 4096 floats), large]; ggml_cuda_ar_wait_stats_report prints the means
+__device__ unsigned long long g_ar_wait_ticks[2];
+__device__ unsigned long long g_ar_wait_n[2];
+
 static __global__ void ggml_cuda_ar_chain_kernel(
         float        *              data,
         float        * __restrict__ inbox_peer_base,
@@ -384,7 +389,8 @@ static __global__ void ggml_cuda_ar_chain_kernel(
         const int    *              flag_mine,
         unsigned int *              seq,
         size_t                      half_elems,
-        int                         spin) {
+        int                         spin,
+        int                         wait_stats) {
     constexpr int ELEMS_PER_VEC = ggml_cuda_get_max_cpy_bytes() / sizeof(float);
     constexpr int ARRIVAL_INTS  = (int)(GGML_CUDA_AR_ARRIVAL_STRIDE / sizeof(int));
     const int tid = threadIdx.x, bid = blockIdx.x;
@@ -416,6 +422,9 @@ static __global__ void ggml_cuda_ar_chain_kernel(
     // spin 0: thread 0 polls with a sleep; 1: it polls without a sleep; 2: every thread polls (the wait then counts as
     // GPU activity for the clock governor)
     if (tid == 0 || spin == 2) {
+#ifdef GGML_USE_HIP
+        const unsigned long long w0 = wait_stats ? __builtin_amdgcn_s_memrealtime() : 0;
+#endif
         while (ggml_cuda_ar_signal_get(flag_mine + bid*ARRIVAL_INTS) - token < 0) {
             if (spin == 0) {
 #ifdef GGML_USE_HIP
@@ -425,6 +434,13 @@ static __global__ void ggml_cuda_ar_chain_kernel(
 #endif
             }
         }
+#ifdef GGML_USE_HIP
+        if (wait_stats && bid == 0 && tid == 0) {
+            const int b = count > 4096 ? 1 : 0;
+            atomicAdd(&g_ar_wait_ticks[b], __builtin_amdgcn_s_memrealtime() - w0);
+            atomicAdd(&g_ar_wait_n[b], 1ull);
+        }
+#endif
     }
     __syncthreads();
     __threadfence_system();
@@ -1423,11 +1439,34 @@ bool ggml_cuda_ar_chain_eligible(const ggml_cuda_ar_pipeline * p, const ggml_ten
 void ggml_cuda_ar_chain_launch(ggml_cuda_ar_pipeline * p, int rank, ggml_tensor * t, cudaStream_t stream) {
     static const int blocks = (int) std::min<uint64_t>(GGML_CUDA_AR_WIDE_MAX_BLOCKS, ggml_cuda_ar_env_u64("GGML_CUDA_AR_P2P_SMALL_BLOCKS", 16));
     static const int spin = (int) ggml_cuda_ar_env_u64("GGML_CUDA_AR_CHAIN_SPIN", 0);
+    static const int wait_stats = (int) ggml_cuda_ar_env_u64("GGML_CUDA_AR_WAIT_STATS", 0);
     const int peer = 1 - rank;
     ggml_cuda_ar_chain_kernel<<<blocks, 256, 0, stream>>>((float *) t->data, (float *) p->chain_inbox[peer],
         (const float *) p->chain_inbox[rank], (int) ggml_nelements(t), p->chain_flag[peer], p->chain_flag[rank],
-        p->chain_seq[rank], GGML_CUDA_AR_CHAIN_HALF_BYTES/sizeof(float), spin);
+        p->chain_seq[rank], GGML_CUDA_AR_CHAIN_HALF_BYTES/sizeof(float), spin, wait_stats);
     CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_cuda_ar_wait_stats_report(const int * devices, int n_dev) {
+    static const int wait_stats = (int) ggml_cuda_ar_env_u64("GGML_CUDA_AR_WAIT_STATS", 0);
+    static int calls = 0;
+    if (!wait_stats || ++calls % 2048 != 0) {
+        return;
+    }
+    for (int j = 0; j < n_dev; ++j) {
+        ggml_cuda_set_device(devices[j]);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        unsigned long long tk[2] = { 0, 0 }, n[2] = { 0, 0 };
+#ifdef GGML_USE_HIP
+        CUDA_CHECK(hipMemcpyFromSymbol(tk, HIP_SYMBOL(g_ar_wait_ticks), sizeof(tk)));
+        CUDA_CHECK(hipMemcpyFromSymbol(n,  HIP_SYMBOL(g_ar_wait_n),     sizeof(n)));
+        const unsigned long long z[2] = { 0, 0 };
+        CUDA_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(g_ar_wait_ticks), z, sizeof(z)));
+        CUDA_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(g_ar_wait_n),     z, sizeof(z)));
+#endif
+        fprintf(stderr, "ar wait stats gpu %d: small %llu ARs, mean wait %.1f us | large %llu ARs, mean wait %.1f us\n", j,
+            n[0], n[0] ? tk[0]/100.0/n[0] : 0.0, n[1], n[1] ? tk[1]/100.0/n[1] : 0.0);
+    }
 }
 
 #else // defined(GGML_USE_MUSA)
@@ -1450,6 +1489,8 @@ bool ggml_cuda_ar_chain_eligible(const ggml_cuda_ar_pipeline *, const ggml_tenso
     return false;
 }
 void ggml_cuda_ar_chain_launch(ggml_cuda_ar_pipeline *, int, ggml_tensor *, cudaStream_t) {
+}
+void ggml_cuda_ar_wait_stats_report(const int *, int) {
 }
 
 #endif // !defined(GGML_USE_MUSA)

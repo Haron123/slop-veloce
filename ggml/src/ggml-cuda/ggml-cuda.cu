@@ -10165,6 +10165,11 @@ static bool ggml_backend_cuda_comm_chain_compute(void * comm_ctx_v, int n_sub, g
             ct.report();
         }
     }
+    {
+        const int devs[2] = { ((ggml_backend_cuda_context *) comm->backends[0]->context)->device,
+                              ((ggml_backend_cuda_context *) comm->backends[1]->context)->device };
+        ggml_cuda_ar_wait_stats_report(devs, 2);
+    }
     return true;
 #else
     GGML_UNUSED(comm_ctx_v); GGML_UNUSED(n_sub); GGML_UNUSED(cgs); GGML_UNUSED(ars);

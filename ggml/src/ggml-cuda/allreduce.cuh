@@ -32,3 +32,4 @@ bool ggml_cuda_ar_allreduce(
 // launch() enqueues the in-place sum for GPU `rank` (0/1) on `stream`; capturable into a graph (device-side tokens).
 bool ggml_cuda_ar_chain_eligible(const ggml_cuda_ar_pipeline * pipeline, const ggml_tensor * t);
 void ggml_cuda_ar_chain_launch(ggml_cuda_ar_pipeline * pipeline, int rank, ggml_tensor * t, cudaStream_t stream);
+void ggml_cuda_ar_wait_stats_report(const int * devices, int n_dev);
