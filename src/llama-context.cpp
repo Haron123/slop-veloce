@@ -178,6 +178,8 @@ llama_context::llama_context(
         const char * e = getenv("LLAMA_GRAPH_CACHE2");
         const int v = e ? atoi(e) : 1;
         graph_cache2 = v >= 2 || (v == 1 && (cparams.ctx_other != nullptr || cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP));
+        const char * en = getenv("LLAMA_GRAPH_CACHE_N");
+        graph_cache_n = std::max(2, en ? atoi(en) : 2);
     }
 
     if (cparams.rope_scaling_type == LLAMA_ROPE_SCALING_TYPE_UNSPECIFIED) {
@@ -690,22 +692,26 @@ void llama_context::resolve_fused_ops(const llama_memory_context_i * mctx, uint3
     }
 }
 
-void llama_context::graph_cache2_swap() {
-    sched_alt_active = !sched_alt_active;
-    std::swap(sched, sched_alt);
-    std::swap(gf_res_prev, gf_res_alt);
-    std::swap(gf_res_prev_active, gf_res_alt_active);
+void llama_context::graph_slot_swap(size_t k) {
+    graph_slot & g = gslots[k];
+    std::swap(sched, g.sched);
+    std::swap(gf_res_prev, g.res);
+    std::swap(gf_res_prev_active, g.active);
+    std::swap(cur_primary, g.primary);
+    std::swap(cur_last_use, g.last_use);
 }
 
 void llama_context::graph_cache2_reset() {
-    for (auto & res : gf_res_alt) {
-        if (res) {
-            res->reset();
+    for (auto & g : gslots) {
+        for (auto & res : g.res) {
+            if (res) {
+                res->reset();
+            }
         }
-    }
-    gf_res_alt_active = nullptr;
-    if (sched_alt) {
-        ggml_backend_sched_reset(sched_alt.get());
+        g.active = nullptr;
+        if (g.sched) {
+            ggml_backend_sched_reset(g.sched.get());
+        }
     }
 }
 
@@ -732,12 +738,8 @@ void llama_context::sched_reserve() {
     for (auto & res : gf_res_prev) {
         res.reset();
     }
-    for (auto & res : gf_res_alt) {
-        res.reset();
-    }
-    gf_res_alt_active = nullptr;
-    sched_alt.reset();
-    sched_alt_active = false;
+    gslots.clear();
+    cur_primary = true;
     gf_res_reserve.reset(new llm_graph_result(max_nodes));
     gf_res_prev_active = nullptr;
 
@@ -1611,30 +1613,54 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // only small batches (the drafter's catch-up and draft steps) take turns between the two slots; prompt-sized
     // ubatches always run on the primary scheduler, the one sched_reserve() sized and set up (on the lazily created
     // second one, MTP-loaded prefill was ~5% slower)
-    if (graph_cache2 && ubatch.n_tokens > 8 && sched_alt_active) {
-        if (cparams.pipeline_parallel) {
-            ggml_backend_sched_synchronize(sched.get());
+    if (graph_cache2 && ubatch.n_tokens > 8 && !cur_primary) {
+        for (size_t k = 0; k < gslots.size(); ++k) {
+            if (gslots[k].primary) {
+                if (cparams.pipeline_parallel) {
+                    ggml_backend_sched_synchronize(sched.get());
+                }
+                graph_slot_swap(k);
+                break;
+            }
         }
-        graph_cache2_swap();
         res     = get_gf_res_prev();
         gf      = res->get_gf();
         gparams = graph_params(res, ubatch, mctx, gtype);
     }
     if (graph_cache2 && ubatch.n_tokens <= 8 && !graph_reuse_disable && !(gf_res_prev_active == res && res->can_reuse(gparams))) {
-        // the current slot does not fit: switch to the other slot (it may hold this shape; if not, it is the older
-        // one and gets rebuilt, keeping the most recent graph cached)
-        if (!sched_alt) {
-            sched_alt.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
-                    gf_res_reserve->get_max_nodes(), cparams.pipeline_parallel, cparams.op_offload));
+        // the slot in use does not fit: switch to a slot holding this shape, else to a new slot (up to
+        // graph_cache_n) or the least recently used one, which gets rebuilt (the most recent graphs stay cached)
+        size_t pick = SIZE_MAX;
+        for (size_t k = 0; k < gslots.size() && pick == SIZE_MAX; ++k) {
+            graph_slot & g = gslots[k];
+            llm_graph_result * r = g.res[n_outputs > 0].get();
+            if (g.sched && r != nullptr && g.active == r && r->can_reuse(graph_params(r, ubatch, mctx, gtype))) {
+                pick = k;
+            }
+        }
+        if (pick == SIZE_MAX) {
+            if ((int) gslots.size() + 1 < graph_cache_n) {
+                gslots.emplace_back();
+                gslots.back().sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
+                        gf_res_reserve->get_max_nodes(), cparams.pipeline_parallel, cparams.op_offload));
+                pick = gslots.size() - 1;
+            } else {
+                for (size_t k = 0; k < gslots.size(); ++k) {
+                    if (pick == SIZE_MAX || gslots[k].last_use < gslots[pick].last_use) {
+                        pick = k;
+                    }
+                }
+            }
         }
         if (cparams.pipeline_parallel) {
             ggml_backend_sched_synchronize(sched.get());
         }
-        graph_cache2_swap();
+        graph_slot_swap(pick);
         res     = get_gf_res_prev();
         gf      = res->get_gf();
         gparams = graph_params(res, ubatch, mctx, gtype);
     }
+    cur_last_use = ++gslot_clock;
 
     if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
@@ -1650,7 +1676,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         n_reused++;
         dt_reused = true;
     } else {
-        { static const bool reuse_dbg_ = [] { const char * e = getenv("LLAMA_DSV4_REUSE_DEBUG"); return e && atoi(e) != 0; }(); if (reuse_dbg_) { LLAMA_LOG_WARN("graph rebuild: n_tokens %u, prev_active %d (ctx %p cache2 %d alt %d out %d gtype %d res %p active %p)\n", ubatch.n_tokens, (int) (gf_res_prev_active == res), (void *) this, (int) graph_cache2, (int) sched_alt_active, (int) (n_outputs > 0), (int) gtype, (void *) res, (void *) gf_res_prev_active); } }
+        { static const bool reuse_dbg_ = [] { const char * e = getenv("LLAMA_DSV4_REUSE_DEBUG"); return e && atoi(e) != 0; }(); if (reuse_dbg_) { LLAMA_LOG_WARN("graph rebuild: n_tokens %u, prev_active %d (ctx %p cache2 %d alt %d out %d gtype %d res %p active %p)\n", ubatch.n_tokens, (int) (gf_res_prev_active == res), (void *) this, (int) graph_cache2, (int) !cur_primary, (int) (n_outputs > 0), (int) gtype, (void *) res, (void *) gf_res_prev_active); } }
         gf_res_prev_active = nullptr;
         res->reset();
 

@@ -385,15 +385,25 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
-    // a second graph slot with its own scheduler (LLAMA_GRAPH_CACHE2): two alternating graph shapes (e.g. the MTP
-    // drafter's catch-up batch and its single-token draft steps) each keep their allocation instead of re-running
-    // ggml_backend_sched_alloc_graph on every switch. Swapped with sched / gf_res_prev on use.
-    ggml_backend_sched_ptr sched_alt;
-    std::array<llm_graph_result_ptr, 2> gf_res_alt;
-    llm_graph_result * gf_res_alt_active = nullptr;
-    bool graph_cache2 = false;
-    bool sched_alt_active = false; // true while `sched` holds the second (unreserved) scheduler
-    void graph_cache2_swap();
+    // more graph slots, each with its own scheduler (LLAMA_GRAPH_CACHE2, LLAMA_GRAPH_CACHE_N slots in total):
+    // alternating graph shapes (the MTP drafter's catch-up batch and its single-token draft steps; the target's
+    // verify batches of 1..3 tokens when the draft length varies) each keep their allocation instead of re-running
+    // the graph build and ggml_backend_sched_alloc_graph on every switch. The slot in use lives in sched /
+    // gf_res_prev / gf_res_prev_active; the others are swapped in on use.
+    struct graph_slot {
+        ggml_backend_sched_ptr               sched;
+        std::array<llm_graph_result_ptr, 2> res;
+        llm_graph_result *                   active   = nullptr;
+        bool                                 primary  = false; // holds the scheduler sched_reserve() set up
+        uint64_t                             last_use = 0;
+    };
+    std::vector<graph_slot> gslots; // the slots not in use
+    bool     graph_cache2   = false;
+    int      graph_cache_n  = 2;    // slots in total, the one in use included
+    bool     cur_primary    = true; // the slot in use holds the reserved scheduler
+    uint64_t cur_last_use   = 0;
+    uint64_t gslot_clock    = 0;
+    void graph_slot_swap(size_t k);
     void graph_cache2_reset();
 
     // host buffer for the model output (logits and embeddings)
