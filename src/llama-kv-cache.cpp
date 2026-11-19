@@ -1282,7 +1282,16 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
 
     // pad the n_kv value so that the graph remains constant across batches and can be reused
     // note: this also helps some backends with performance (f.ex https://github.com/ggml-org/llama.cpp/pull/16812#issuecomment-3455112220)
-    const uint32_t n_pad_cur = std::max(n_pad, 256u);
+    // LLAMA_KV_PAD=N (multiple of 256, default 1024; 256 = old behaviour) for ubatches of up to 8 tokens (decode, MTP
+    // verify and drafts): coarser steps, a quarter of the graph rebuilds while the context grows (a rebuild of the
+    // tensor-split target graph costs ~70 ms of host time), for some masked cells more in the attention. Prompt-sized
+    // ubatches keep the 256 steps. 1024 kept the MTP suite output identical (fully masked FA tiles add exact zeros);
+    // 768 and 1536 changed it (other FA parallel_blocks) and were slower
+    static const uint32_t n_pad_env = [] { const char * e = getenv("LLAMA_KV_PAD"); return e ? (uint32_t) atoi(e) : 1024u; }();
+    uint32_t n_pad_cur = std::max(n_pad, 256u);
+    if (n_pad_env > n_pad_cur && n_pad_env % n_pad_cur == 0 && sinfo.size() <= 8) {
+        n_pad_cur = n_pad_env;
+    }
 
     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
         const auto & cells = v_cells[sinfo.strm[s]];
