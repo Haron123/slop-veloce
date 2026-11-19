@@ -348,7 +348,10 @@ bool ggml_cuda_gcn_f32_matvec(ggml_backend_cuda_context & ctx, const ggml_tensor
             dst->nb[0] != sizeof(float) || ggml_cuda_is_f16_inplace(ctx, src1)) {
         return false;
     }
-    const int ks = env_ks ? env_ks : M < 1024 ? 4 : M < 4096 ? 2 : 1;
+    // KS 4 only when the 64-chunk strides split evenly over 4 waves: Qwen3.8's MTP router (K 2560: 10 strides, 512 rows)
+    // took 44 us with KS 4 against 8 us with KS 2 (on gfx906)
+    const int ns_k = (int) ((K/4 + 63)/64);
+    const int ks = env_ks ? env_ks : M < 1024 ? (ns_k % 4 == 0 ? 4 : 2) : M < 4096 ? 2 : 1;
     const int64_t ws = src0->nb[1] / sizeof(float);
     const int64_t ys = N > 1 ? src1->nb[1] / sizeof(float) : 0;
     const int64_t ds = N > 1 ? dst->nb[1] / sizeof(float) : 0;
