@@ -2598,6 +2598,24 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend, 
     // If the previous cgraph had a defined UID it can be used to skip rebuilding the subgraphs per simple backend.
     const bool needs_rebuild = (cgraph->uid == 0) || (cgraph->uid != backend_ctx->uid);
 
+    // GGML_META_REBUILD_STATS=N: every N graph computes, print how many needed a subgraph rebuild and their host time
+    static const int rb_stats = [] { const char * e = getenv("GGML_META_REBUILD_STATS"); return e ? atoi(e) : 0; }();
+    static int64_t rb_n = 0, rb_calls = 0, rb_us = 0;
+    const int64_t rb_t0 = rb_stats ? ggml_time_us() : 0;
+    struct rb_guard_t {
+        bool on; bool rb; int64_t t0; int64_t * n; int64_t * calls; int64_t * us; int every;
+        ~rb_guard_t() {
+            if (!on) { return; }
+            (*calls)++;
+            if (rb) { (*n)++; *us += ggml_time_us() - t0; }
+            if (*calls % every == 0) {
+                fprintf(stderr, "meta rebuild stats: %lld of %lld graph computes rebuilt subgraphs, %.3f ms host each (whole compute call)\n",
+                    (long long) *n, (long long) *calls, *n ? *us/1e3/(*n) : 0.0);
+                *n = 0; *calls = 0; *us = 0;
+            }
+        }
+    } rb_guard { rb_stats > 0, needs_rebuild, rb_t0, &rb_n, &rb_calls, &rb_us, rb_stats > 0 ? rb_stats : 1 };
+
     bool max_nnodes_raised = false;
     if (cgraph->n_nodes > backend_ctx->max_nnodes) {
         for (size_t j = 0; j < n_backends; j++) {
