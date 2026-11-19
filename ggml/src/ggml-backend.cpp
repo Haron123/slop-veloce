@@ -2393,10 +2393,21 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
 
+    // GGML_SCHED_ALLOC_TIMING=1 (debug): host time of the split and the allocation for calls over 2 ms
+    static const bool alloc_timing = [] { const char * e = getenv("GGML_SCHED_ALLOC_TIMING"); return e && atoi(e) != 0; }();
+    const int64_t t0 = alloc_timing ? ggml_time_us() : 0;
     ggml_backend_sched_split_graph(sched, graph);
+    const int64_t t1 = alloc_timing ? ggml_time_us() : 0;
 
     if (!ggml_backend_sched_alloc_splits(sched)) {
         return false;
+    }
+    if (alloc_timing) {
+        const int64_t t2 = ggml_time_us();
+        if (t2 - t0 > 2000) {
+            GGML_LOG_INFO("sched alloc timing: %d nodes, %d splits: split_graph %.2f ms, alloc_splits %.2f ms\n",
+                graph->n_nodes, sched->n_splits, (t1 - t0)/1e3, (t2 - t1)/1e3);
+        }
     }
 
     sched->is_alloc = true;
