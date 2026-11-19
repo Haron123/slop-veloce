@@ -926,8 +926,11 @@ static bool hc_ranges_overlap(const ggml_tensor * a, const ggml_tensor * b) {
     return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
 }
 
+// read_barrier: the launch reads every block's inputs before any block writes (hc_combine_norm_dec's 4-blocks-per-token
+// path with the device-scope counter), so xn may overlap the combine's inputs for any token count (not the norm weight,
+// which is read after the barrier)
 static bool hc_combine_norm_aliasing_ok(const ggml_tensor * post_node, const ggml_tensor * mul, const ggml_tensor * w,
-                                        const ggml_tensor * raw_post) {
+                                        const ggml_tensor * raw_post, const bool read_barrier = false) {
     const ggml_tensor * bo  = post_node->src[0];
     const ggml_tensor * res = post_node->src[1];
     const ggml_tensor * pw  = raw_post ? raw_post : post_node->src[2];
@@ -939,7 +942,7 @@ static bool hc_combine_norm_aliasing_ok(const ggml_tensor * post_node, const ggm
     // (not when xn is stored as F16 in place, see ggml_cuda_hc_xn_f16_inplace_safe)
     const bool xn_on_res = mul->data == res->data && ggml_are_same_shape(mul, res) && ggml_are_same_stride(mul, res);
     for (const ggml_tensor * in : ins) {
-        if (hc_ranges_overlap(mul, in) && !(single_block && in != w) && !(in == res && xn_on_res)) {
+        if (hc_ranges_overlap(mul, in) && !((single_block || read_barrier) && in != w) && !(in == res && xn_on_res)) {
             return false;
         }
         if (in != res && hc_ranges_overlap(post_node, in)) {
@@ -1216,6 +1219,15 @@ static __global__ void hc_combine_norm_dec(
     }
 }
 
+// whether ggml_cuda_hc_combine_norm_dec runs the read-barrier path for an aliased xn (GGML_HC_COMBINE_NORM_SPLIT and
+// GGML_HC_COMBINE_NORM_SYNC on, at most 16 tokens); GGML_HC_COMBINE_NORM_ALIAS_NT=0: only one token may alias
+static bool hc_cn_read_barrier(const ggml_tensor * x) {
+    static const bool split_env = [] { const char * e = getenv("GGML_HC_COMBINE_NORM_SPLIT"); return !e || atoi(e) != 0; }();
+    static const bool sync_env  = [] { const char * e = getenv("GGML_HC_COMBINE_NORM_SYNC");  return !e || atoi(e) != 0; }();
+    static const bool nt_env    = [] { const char * e = getenv("GGML_HC_COMBINE_NORM_ALIAS_NT"); return !e || atoi(e) != 0; }();
+    return split_env && sync_env && nt_env && x->ne[2] <= 16;
+}
+
 bool ggml_cuda_hc_combine_norm_dec_supported(const ggml_tensor * post_node, const ggml_tensor * rms, const ggml_tensor * mul,
                                              const ggml_tensor * raw_post) {
     static const bool disabled = [] { const char * e = getenv("GGML_HC_NO_COMBINE_NORM_DEC"); return e && atoi(e) != 0; }();
@@ -1234,7 +1246,7 @@ bool ggml_cuda_hc_combine_norm_dec_supported(const ggml_tensor * post_node, cons
         pw->type == GGML_TYPE_F32 && ggml_is_contiguous(rs) && ggml_are_same_shape(rs, x) && bo->ne[0] == x->ne[0] &&
         bo->nb[0] == sizeof(float) && bo->nb[1] % 16 == 0 && ((uintptr_t) bo->data) % 16 == 0 &&
         ((uintptr_t) rs->data) % 16 == 0 && ((uintptr_t) mul->data) % 16 == 0 && ((uintptr_t) post_node->data) % 16 == 0 &&
-        ((uintptr_t) w->data) % 16 == 0 && hc_combine_norm_aliasing_ok(post_node, mul, w, raw_post);
+        ((uintptr_t) w->data) % 16 == 0 && hc_combine_norm_aliasing_ok(post_node, mul, w, raw_post, hc_cn_read_barrier(x));
 }
 
 void ggml_cuda_hc_combine_norm_dec(ggml_backend_cuda_context & ctx, ggml_tensor * post_node, const ggml_tensor * rms,
