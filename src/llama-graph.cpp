@@ -1402,9 +1402,10 @@ void llm_graph_result::reset() {
 }
 
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
-    // LLAMA_INPUT_TIMING=1 (debug): host time per input class for single-token ubatches, printed every 64 calls
-    static const bool timing = [] { const char * e = getenv("LLAMA_INPUT_TIMING"); return e && atoi(e) != 0; }();
-    if (!timing || ubatch->n_tokens != 1) {
+    // LLAMA_INPUT_TIMING=N (debug): host time per input class for N-token ubatches, printed every 64 calls
+    static const int timing_nt = [] { const char * e = getenv("LLAMA_INPUT_TIMING"); return e ? atoi(e) : 0; }(); // tokens per ubatch (1 = the old =1)
+    const bool timing = timing_nt > 0;
+    if (!timing || (int) ubatch->n_tokens != timing_nt) {
         for (auto & input : inputs) {
             input->set_input(ubatch);
         }
