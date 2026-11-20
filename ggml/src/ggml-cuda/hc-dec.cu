@@ -674,7 +674,7 @@ bool ggml_cuda_bf16mv_multi_supported(const ggml_tensor * mm) {
     return enabled && mm->op == GGML_OP_MUL_MAT && w->type == GGML_TYPE_BF16 && x->type == GGML_TYPE_F32 &&
         mm->type == GGML_TYPE_F32 && w->ne[0] == BF16MV_KW*64*8*BF16MV_NP && w->ne[2] == 1 && w->ne[3] == 1 &&
         w->nb[0] == 2 && w->nb[1] % 16 == 0 && ((uintptr_t) w->data) % 16 == 0 &&
-        x->ne[1] >= 1 && x->ne[1] <= 4 && x->ne[2] == 1 && x->ne[3] == 1 && x->nb[1] % 16 == 0 &&
+        x->ne[1] >= 1 && x->ne[1] <= 8 && x->ne[2] == 1 && x->ne[3] == 1 && x->nb[1] % 16 == 0 &&
         x->nb[0] == sizeof(float) && ((uintptr_t) x->data) % 16 == 0 &&
         ggml_is_contiguous(mm) && w->ne[1] <= (1 << 20);
 }
@@ -706,10 +706,15 @@ bool ggml_cuda_bf16mv_multi(ggml_backend_cuda_context & ctx, const ggml_tensor *
         const int K = (int) mms[0]->src[0]->ne[0];
         const int64_t xs = x->nb[1]/sizeof(float);
         const dim3 grid((n_rows + BF16NT_R - 1)/BF16NT_R);
+        // 5..8 tokens: several slots' MTP verifies in one batch (-np 2: 6 tokens fell back to MMVF's bf16 path, ~42 us)
         switch (nt) {
             case 2:  bf16mv_nt_dec<2><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs); break;
             case 3:  bf16mv_nt_dec<3><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs); break;
-            default: bf16mv_nt_dec<4><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs); break;
+            case 4:  bf16mv_nt_dec<4><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs); break;
+            case 5:  bf16mv_nt_dec<5><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs); break;
+            case 6:  bf16mv_nt_dec<6><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs); break;
+            case 7:  bf16mv_nt_dec<7><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs); break;
+            default: bf16mv_nt_dec<8><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs); break;
         }
     }
     CUDA_CHECK(cudaGetLastError());
