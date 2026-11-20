@@ -403,7 +403,7 @@ bool ggml_cuda_hc_up_pre_dec_supported(int cc, const ggml_tensor * scale, const 
     const int64_t nt = lo->ne[1];
     return ggml_get_op_params_f32(scale, 1) == 0.0f && // no bias
         lo->type == GGML_TYPE_F32 && lo->ne[2] == 1 && lo->ne[3] == 1 && lo->nb[0] == sizeof(float) &&
-        nt >= 1 && nt <= 4 && mm->src[1] == silu &&
+        nt >= 1 && nt <= 8 && mm->src[1] == silu &&
         (w->type == GGML_TYPE_Q8_0 || (w->type == GGML_TYPE_BF16 && bf16_ok && w->ne[0] == 8*HC_DEC_BF16_L*HC_DEC_BF16_NP &&
                                        w->nb[1] % 16 == 0 && ((uintptr_t) w->data) % 16 == 0)) &&
         ggml_is_contiguous(w) && w->ne[0] == lo->ne[0] && w->ne[0] % 64 == 0 &&
@@ -427,7 +427,7 @@ static block_q8_1 * hc_up_q8_slot(ggml_backend_cuda_context & ctx, const ggml_te
     static const bool nt_env = [] { const char * e = getenv("GGML_CUDA_HC_UP_Q8_NT"); return !e || atoi(e) != 0; }();
     const int64_t E  = pre->ne[0];
     const int64_t nt = pre->ne[1];
-    if (!q8_env || E % MATRIX_ROW_PADDING != 0 || !ggml_is_contiguous(pre) || nt < 1 || nt > 4 || (nt > 1 && !nt_env) ||
+    if (!q8_env || E % MATRIX_ROW_PADDING != 0 || !ggml_is_contiguous(pre) || nt < 1 || nt > 8 || (nt > 1 && !nt_env) ||
             pre->ne[2] != 1 || pre->ne[3] != 1) {
         return nullptr;
     }
@@ -476,7 +476,11 @@ void ggml_cuda_hc_up_pre_dec(ggml_backend_cuda_context & ctx, const ggml_tensor 
                 case 1:  HC_UP_Q8(1); break;
                 case 2:  HC_UP_Q8(2); break;
                 case 3:  HC_UP_Q8(3); break;
-                default: HC_UP_Q8(4); break;
+                case 4:  HC_UP_Q8(4); break;
+                case 5:  HC_UP_Q8(5); break;
+                case 6:  HC_UP_Q8(6); break;
+                case 7:  HC_UP_Q8(7); break;
+                default: HC_UP_Q8(8); break;
             }
 #undef HC_UP_Q8
             CUDA_CHECK(cudaGetLastError());
@@ -486,7 +490,11 @@ void ggml_cuda_hc_up_pre_dec(ggml_backend_cuda_context & ctx, const ggml_tensor 
             case 1:  HC_UP_PRE_BF16(1); break;
             case 2:  HC_UP_PRE_BF16(2); break;
             case 3:  HC_UP_PRE_BF16(3); break;
-            default: HC_UP_PRE_BF16(4); break;
+            case 4:  HC_UP_PRE_BF16(4); break;
+            case 5:  HC_UP_PRE_BF16(5); break;
+            case 6:  HC_UP_PRE_BF16(6); break;
+            case 7:  HC_UP_PRE_BF16(7); break;
+            default: HC_UP_PRE_BF16(8); break;
         }
 #undef HC_UP_PRE_BF16
         CUDA_CHECK(cudaGetLastError());
@@ -501,7 +509,11 @@ void ggml_cuda_hc_up_pre_dec(ggml_backend_cuda_context & ctx, const ggml_tensor 
         case 1:  HC_UP_PRE_T(1); break;
         case 2:  HC_UP_PRE_T(2); break;
         case 3:  HC_UP_PRE_T(3); break;
-        default: HC_UP_PRE_T(4); break;
+        case 4:  HC_UP_PRE_T(4); break;
+        case 5:  HC_UP_PRE_T(5); break;
+        case 6:  HC_UP_PRE_T(6); break;
+        case 7:  HC_UP_PRE_T(7); break;
+        default: HC_UP_PRE_T(8); break;
     }
 #undef HC_UP_PRE_T
 #undef HC_UP_PRE
