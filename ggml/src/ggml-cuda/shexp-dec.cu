@@ -413,7 +413,8 @@ bool ggml_cuda_shexp_dec_supported(const ggml_tensor * const * nodes) {
     // 2..4 tokens (an MTP verify): pp3 batch 27.31 -> 26.99 ms; GGML_CUDA_SHEXP_NT=0 keeps those on the generic path
     static const bool multi = [] { const char * e = getenv("GGML_CUDA_SHEXP_NT"); return !e || atoi(e) != 0; }();
     const int64_t nt = x->ne[1];
-    return up->src[1] == x && (nt == 1 || multi) && sg->src[1] == x && x->type == GGML_TYPE_F32 && nt >= 1 && nt <= 4 && x->ne[2] == 1 && x->ne[3] == 1 &&
+    // 5..8 tokens run as chunks of 4 (ggml_cuda_shexp_dec)
+    return up->src[1] == x && (nt == 1 || multi) && sg->src[1] == x && x->type == GGML_TYPE_F32 && nt >= 1 && nt <= 8 && x->ne[2] == 1 && x->ne[3] == 1 &&
         x->ne[0] == K && ggml_is_contiguous(x) &&
         ggml_get_glu_op(glu) == GGML_GLU_OP_SWIGLU && glu->src[0] == gate && glu->src[1] == up &&
         down->src[1] == glu && ggml_get_unary_op(sig) == GGML_UNARY_OP_SIGMOID && sig->src[0] == sg &&
@@ -446,10 +447,18 @@ void ggml_cuda_shexp_dec(ggml_backend_cuda_context & ctx, const ggml_tensor * co
 
     ggml_cuda_pool_alloc<char> yq_local(ctx.pool());
     const block_q8_1 * yq = (const block_q8_1 *) ggml_cuda_q8_1_activation(ctx, x, wg->type, GGML_PAD(K, MATRIX_ROW_PADDING), yq_local);
-    const int nt = (int) x->ne[1];
+    const int nt_all = (int) x->ne[1];
     const int64_t sy = GGML_PAD(K, MATRIX_ROW_PADDING)/QK8_1, sx = x->nb[1]/sizeof(float);
-    ggml_cuda_pool_alloc<float> gu(ctx.pool(), (size_t) (2*R + 1)*nt);
-    float * gdot = gu.get() + 2*R*nt;
+    // 5..8 tokens (several slots' MTP verifies in one batch): the kernels take up to 4, so chunks of 4 tokens
+    const int nt_max = std::min(nt_all, 4);
+    ggml_cuda_pool_alloc<float> gu(ctx.pool(), (size_t) (2*R + 1)*nt_max);
+    float * gdot = gu.get() + 2*R*nt_max;
+    for (int t0 = 0; t0 < nt_all; t0 += 4) {
+    const int nt = std::min(4, nt_all - t0);
+    const block_q8_1 * yq_c  = yq + t0*sy;
+    const float      * x_c   = (const float *) x->data + t0*sx;
+    const float      * moe_c = (const float *) moe->data + (int64_t) t0*M;
+    float            * add_c = (float *) add->data + (int64_t) t0*M;
 
     const int nb1 = (2*R + 3)/4 + 1;
     // GGML_CUDA_SHEXP_KU=0: the generic loops also at K 2560
@@ -461,7 +470,7 @@ void ggml_cuda_shexp_dec(ggml_backend_cuda_context & ctx, const ggml_tensor * co
 #define SHEXP_GU(TG, TU) if (nt > 1 && ku10_nt) SHEXP_GU1(TG, TU, true, 10); else if (nt > 1) SHEXP_GU1(TG, TU, true, 0); \
         else if (ku10) SHEXP_GU1(TG, TU, false, 10); else SHEXP_GU1(TG, TU, false, 0)
 #define SHEXP_GU1(TG, TU, MU, KU) shexp_gu_dec<TG, TU, MU, KU><<<nb1, 256, 0, stream>>>((const char *) wg->data, (const char *) wu->data, wg->nb[1], \
-        wu->nb[1], R, K, yq, sy, (const char *) w1->data, w1->type == GGML_TYPE_BF16, (const float *) x->data, sx, gu.get(), gdot, nt)
+        wu->nb[1], R, K, yq_c, sy, (const char *) w1->data, w1->type == GGML_TYPE_BF16, x_c, sx, gu.get(), gdot, nt)
 #define SHEXP_GU_U(TG) switch (wu->type) { \
         case GGML_TYPE_Q4_K:   SHEXP_GU(TG, GGML_TYPE_Q4_K);   break; \
         case GGML_TYPE_Q5_K:   SHEXP_GU(TG, GGML_TYPE_Q5_K);   break; \
@@ -486,7 +495,7 @@ void ggml_cuda_shexp_dec(ggml_backend_cuda_context & ctx, const ggml_tensor * co
     // GGML_CUDA_SHEXP_DN_U=0: the generic row loop in the down kernel
     static const bool dn_u_env = [] { const char * e = getenv("GGML_CUDA_SHEXP_DN_U"); return !e || atoi(e) != 0; }();
 #define SHEXP_DN3(TD, MU, NB) shexp_down_dec<TD, MU, NB><<<nb2, SHEXP_DOWN_NT, smem, stream>>>((const char *) wd->data, wd->nb[1], M, R, \
-        gu.get(), gdot, (const float *) moe->data, (float *) add->data, experts, ew, n_used, nt, (dn_pf && n_used <= WARP_SIZE) ? 1 : 0)
+        gu.get(), gdot, moe_c, add_c, experts, ew, n_used, nt, (dn_pf && n_used <= WARP_SIZE) ? 1 : 0)
 #define SHEXP_DN(TD, MU) do { const int dnb = dn_u_env && R % ggml_cuda_type_traits<TD>::qk == 0 ? R/ggml_cuda_type_traits<TD>::qk : 0; \
         if (dnb == 10) SHEXP_DN3(TD, MU, 10); else if (dnb == 20) SHEXP_DN3(TD, MU, 20); else if (dnb == 40) SHEXP_DN3(TD, MU, 40); \
         else SHEXP_DN3(TD, MU, 0); } while (0)
@@ -498,4 +507,5 @@ void ggml_cuda_shexp_dec(ggml_backend_cuda_context & ctx, const ggml_tensor * co
 #undef SHEXP_DN
 #undef SHEXP_DN3
     CUDA_CHECK(cudaGetLastError());
+    }
 }
