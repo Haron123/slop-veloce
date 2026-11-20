@@ -67,6 +67,10 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 //
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first = false);
 
+// how many of the largest logits the sampler needs (1: greedy, k: top-k first), 0 when it needs the full logits row
+// (a context with llama_set_logits_topk "only" can then serve it)
+int32_t common_sampler_logits_topk_need(const struct common_sampler * gsmpl);
+
 // generalized version of common_sampler_sample
 //
 // will cross-reference the sampled tokens with a batch of draft tokens and accept those that match

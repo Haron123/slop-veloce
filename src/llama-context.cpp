@@ -1435,19 +1435,24 @@ void llama_context::set_embeddings_nextn(bool value, bool masked) {
 void llama_context::set_logits_topk(int32_t k, int32_t parts, bool only) {
     k     = std::max(0, k);
     parts = std::max(1, parts);
-    if (cparams.logits_topk == k && cparams.logits_topk_parts == parts && cparams.logits_topk_only == only) {
+    if (cparams.logits_topk_only != (only && k > 0)) {
+        LLAMA_LOG_DEBUG("%s: logits top-k %d x %d, full rows %s\n", __func__, k, parts, only && k > 0 ? "off" : "on");
+        static const bool dbg = getenv("LLAMA_TOPK_DEBUG") != nullptr;
+        if (dbg) { LLAMA_LOG_INFO("%s: logits top-k %d x %d, full rows %s\n", __func__, k, parts, only && k > 0 ? "off" : "on"); }
+    }
+    cparams.logits_topk_only = only && k > 0; // extraction only: no graph change
+    if (cparams.logits_topk == k && cparams.logits_topk_parts == parts) {
         return;
     }
     cparams.logits_topk       = k;
     cparams.logits_topk_parts = parts;
-    cparams.logits_topk_only  = only && k > 0;
     sched_need_reserve = true; // the graphs gain or lose the top-k nodes
 }
 
 int32_t llama_context::get_logits_topk_ith(int32_t i, int32_t * ids, float * vals, int32_t k_max) {
     output_reorder();
-    if (topk.cap == 0 || topk.k <= 0) {
-        return 0;
+    if (topk.cap == 0 || topk.k <= 0 || k_max > topk.k) {
+        return 0; // no data, or k_max beyond the per-part k: the merged list would not be the exact top k_max
     }
     int64_t j = -1;
     try {

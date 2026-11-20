@@ -7,6 +7,8 @@
 
 #include "ggml.h"
 
+#include "../src/llama-ext.h" // llama_get_logits_topk_ith
+
 #include <algorithm>
 #include <cctype>
 #include <climits>
@@ -706,6 +708,13 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+int32_t common_sampler_logits_topk_need(const struct common_sampler * gsmpl) {
+    if (!gsmpl) {
+        return 0;
+    }
+    return gsmpl->greedy ? 1 : gsmpl->topk_fast;
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -718,6 +727,31 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & rbudget = gsmpl->rbudget;
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+
+    // device-side top-k (llama_set_logits_topk): the greedy and top-k fast paths only need the k largest logits
+    if (gsmpl->greedy || gsmpl->topk_fast > 0) {
+        const int32_t want = gsmpl->greedy ? 1 : gsmpl->topk_fast;
+        thread_local std::vector<int32_t> tk_ids;
+        thread_local std::vector<float>   tk_vals;
+        tk_ids.resize(want);
+        tk_vals.resize(want);
+        if (!llama_get_sampled_logits_ith(ctx, idx) && !llama_get_sampled_probs_ith(ctx, idx) &&
+                llama_get_logits_topk_ith(ctx, idx, tk_ids.data(), tk_vals.data(), want) == want) {
+            if (gsmpl->greedy) {
+                gsmpl->cur.resize(1);
+                gsmpl->cur[0] = llama_token_data{tk_ids[0], tk_vals[0], 1.0f};
+                cur_p = { gsmpl->cur.data(), 1, 0, false };
+                return tk_ids[0];
+            }
+            gsmpl->cur.resize(want);
+            for (int32_t q = 0; q < want; ++q) {
+                gsmpl->cur[q] = llama_token_data{tk_ids[q], tk_vals[q], 0.0f};
+            }
+            cur_p = { gsmpl->cur.data(), (size_t) want, -1, true };
+            llama_sampler_apply(chain, &cur_p);
+            return cur_p.data[cur_p.selected].id;
+        }
+    }
 
     if (gsmpl->greedy) {
         const float * logits = llama_get_logits_ith(ctx, idx);

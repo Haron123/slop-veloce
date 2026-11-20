@@ -17,6 +17,8 @@
 #include "mtmd.h"
 #include "mtmd-helper.h"
 
+#include "../../src/llama-ext.h" // llama_set_logits_topk, llama_model_n_split_devices
+
 #include <algorithm>
 #include <cstddef>
 #include <cinttypes>
@@ -937,6 +939,10 @@ private:
     common_context_seq_rm_type ctx_tgt_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
     common_context_seq_rm_type ctx_dft_seq_rm_type = COMMON_CONTEXT_SEQ_RM_TYPE_NO;
 
+    // LLAMA_SERVER_GPU_TOPK (default 1, -sm tensor): the target's 64 largest logits per vocab slice are found on the
+    // devices; when every active slot samples greedy or top-k first (k <= 64) the full logits rows are not copied out
+    int32_t tgt_topk_parts = 0;
+
     common_speculative_ptr spec;
 
     bool add_bos_token = true;
@@ -1280,6 +1286,15 @@ private:
         }
 
         slots.clear();
+
+        {
+            static const bool env_on = [] { const char * e = getenv("LLAMA_SERVER_GPU_TOPK"); return !e || atoi(e) != 0; }();
+            const int32_t parts = llama_model_n_split_devices(llama_get_model(ctx_tgt));
+            if (env_on && parts > 1) {
+                llama_set_logits_topk(ctx_tgt, 64, parts, /*only*/ false);
+                tgt_topk_parts = parts;
+            }
+        }
 
         ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
         if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
@@ -3810,6 +3825,18 @@ private:
         bool has_output = false;
         for (int i = off; i < off + batch_view.n_tokens; ++i) {
             has_output |= batch.tokens[i].output;
+        }
+
+        // the full logits rows are needed unless every slot that may sample is served by the device top-k
+        if (tgt_topk_parts > 0) {
+            bool only = true;
+            for (auto & slot : slots) {
+                if (slot.is_processing() && slot.smpl) {
+                    const int32_t need = common_sampler_logits_topk_need(slot.smpl.get());
+                    only = only && need >= 1 && need <= 64;
+                }
+            }
+            llama_set_logits_topk(ctx_tgt, 64, tgt_topk_parts, only);
         }
 
         // yield to the queue, so we can still handle metrics tasks while decoding

@@ -126,10 +126,11 @@ LLAMA_API llama_context * llama_get_ctx_other(struct llama_context * ctx);
 
 // Device-side logits top-k: every output row's k largest logits are found on the device, per vocabulary part (parts:
 // the vocab slices of -sm tensor's devices, llama_model_n_split_devices; 1 otherwise), and copied out as ids + logits.
-// only: skip copying the full rows (llama_get_logits_ith then has no data for this context). k 0 turns it off.
+// only: skip copying the full rows (llama_get_logits_ith then has no data for this context; changing only this flag
+// needs no graph rebuild). k 0 turns it off.
 LLAMA_API void    llama_set_logits_topk(struct llama_context * ctx, int32_t k, int32_t parts, bool only);
-// the merged candidates of output i (as llama_get_logits_ith): up to k_max, largest logit first (equal logits: lower id
-// first); returns their number, 0 without top-k data
+// the merged candidates of output i (as llama_get_logits_ith): the k_max largest logits, largest first (equal logits:
+// lower id first); returns k_max, or 0 without top-k data or when k_max exceeds the k set (not an exact top k_max)
 LLAMA_API int32_t llama_get_logits_topk_ith(struct llama_context * ctx, int32_t i, int32_t * ids, float * vals, int32_t k_max);
 // number of devices the model's tensors are split over with -sm tensor (1 for other split modes)
 LLAMA_API int32_t llama_model_n_split_devices(const struct llama_model * model);
