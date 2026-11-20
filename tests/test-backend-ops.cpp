@@ -13011,6 +13011,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K,   GGML_TYPE_F32, 6144,   n, 2560, {1, 1}, {1, 1}));
     }
 
+    // router / indexer projections (bf16 2560 -> 512) at the 3-token MTP verify
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 512, 3, 2560, {1, 1}, {1, 1}));
+
     // the same mixer matvecs per device with -sm tensor on 2 GPUs (rows or K halved), at the 3-token MTP verify
     for (ggml_type t : {GGML_TYPE_Q6_K, GGML_TYPE_Q5_K, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS}) {
         for (auto mk : std::vector<std::pair<int, int>>{{5120, 2560}, {6144, 2560}, {3072, 2560}, {2560, 3072}, {256, 2560}}) {

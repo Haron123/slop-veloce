@@ -10006,6 +10006,39 @@ static bool ggml_backend_cuda_comm_chain_compute(void * comm_ctx_v, int n_sub, g
     if (off || comm == nullptr || comm->backends.size() != 2 || comm->ar_pipeline == nullptr || n_sub < 2) {
         return false;
     }
+    static const bool graphs_off = getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr;
+    // GGML_CUDA_CHAIN_FAST (default 1): the subgraphs of the last ready launch, by pointer and uid (the meta backend gives
+    // rebuilt subgraphs new uids; ggml_cuda_graph_update_required trusts an unchanged uid the same way): when every one
+    // is unchanged, replay the captured chain without re-deriving keys, update checks and eligibility (~25 us/launch)
+    static const bool fast_env = [] { const char * e = getenv("GGML_CUDA_CHAIN_FAST"); return !e || atoi(e) != 0; }();
+    struct chain_fast_entry {
+        std::vector<const ggml_cgraph *> g;
+        std::vector<uint64_t> uid;
+        ggml_backend_cuda_context::chain_graph * cg[2] = { nullptr, nullptr };
+        int n_parts = 0;
+    };
+    static chain_fast_entry fast_lru[4];
+    static int fast_next = 0;
+    if (fast_env && !graphs_off) {
+        for (chain_fast_entry & fe : fast_lru) {
+            if ((int) fe.g.size() != 2*n_sub || fe.cg[0] == nullptr || fe.g[0] != cgs[0] || fe.uid[0] != cgs[0]->uid) {
+                continue;
+            }
+            bool same = true;
+            for (int k = 1; k < 2*n_sub && same; ++k) {
+                same = fe.g[k] == cgs[k] && fe.uid[k] == cgs[k]->uid && cgs[k]->uid != 0;
+            }
+            if (!same || fe.cg[0]->instance == nullptr || fe.cg[1]->instance == nullptr || fe.n_parts != 1) {
+                continue;
+            }
+            for (int j = 0; j < 2; ++j) {
+                auto * ctx = (ggml_backend_cuda_context *) comm->backends[j]->context;
+                ggml_cuda_set_device(ctx->device);
+                CUDA_CHECK(cudaGraphLaunch(fe.cg[j]->instance, ctx->stream()));
+            }
+            return true;
+        }
+    }
     for (int j = 0; j < 2; ++j) {
         for (int i = 0; i < n_sub; ++i) {
             if (cgs[j*n_sub + i]->n_nodes == 0) {
@@ -10016,7 +10049,6 @@ static bool ggml_backend_cuda_comm_chain_compute(void * comm_ctx_v, int n_sub, g
             }
         }
     }
-    static const bool graphs_off = getenv("GGML_CUDA_DISABLE_GRAPHS") != nullptr;
     // GGML_CHAIN_TIMING=1 (debug): host-side phase sums of the chain launch, printed every 512 calls
     struct chain_timing {
         bool on = [] { const char * e = getenv("GGML_CHAIN_TIMING"); return e && atoi(e) != 0; }();
@@ -10149,6 +10181,33 @@ static bool ggml_backend_cuda_comm_chain_compute(void * comm_ctx_v, int n_sub, g
             if (ggml_cuda_lock_counter.fetch_sub(1, std::memory_order_relaxed) == 1) {
                 ggml_cuda_lock_cv.notify_all();
             }
+        }
+    }
+    // a ready launch (no capture this time: both instances existed and nothing changed): remember it for the fast path
+    if (fast_env && st[0] == CHAIN_READY && st[1] == CHAIN_READY && n_parts == 1) {
+        bool uids_ok = true;
+        for (int k = 0; k < 2*n_sub && uids_ok; ++k) {
+            uids_ok = cgs[k]->uid != 0;
+        }
+        if (uids_ok) {
+            chain_fast_entry * fe = nullptr;
+            for (chain_fast_entry & e : fast_lru) {
+                if (!e.g.empty() && e.g[0] == cgs[0]) {
+                    fe = &e;
+                }
+            }
+            if (fe == nullptr) {
+                fe = &fast_lru[fast_next];
+                fast_next = (fast_next + 1) % 4;
+            }
+            fe->g.assign(cgs, cgs + 2*n_sub);
+            fe->uid.resize(2*n_sub);
+            for (int k = 0; k < 2*n_sub; ++k) {
+                fe->uid[k] = cgs[k]->uid;
+            }
+            fe->cg[0] = cg[0];
+            fe->cg[1] = cg[1];
+            fe->n_parts = n_parts;
         }
     }
     {
