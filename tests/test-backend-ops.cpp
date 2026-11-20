@@ -13011,6 +13011,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q5_K,   GGML_TYPE_F32, 6144,   n, 2560, {1, 1}, {1, 1}));
     }
 
+    // the DSA indexer's top 2048 KV positions per token at the 3-token MTP verify (~19K context) and the 1-token draft
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {19456, 3, 1, 1}, 2048));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {40960, 3, 1, 1}, 2048));
+    test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {124160, 3, 1, 1}, 64));
+
     // router / indexer projections (bf16 2560 -> 512) at the 3-token MTP verify
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 512, 3, 2560, {1, 1}, {1, 1}));
 
