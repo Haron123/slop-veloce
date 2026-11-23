@@ -260,8 +260,14 @@ template <ggml_type type, int NT, int LPR>
 __launch_bounds__(256)
 static __global__ void gcn_kq_mv(const char * __restrict__ W, const block_q8_1 * __restrict__ y, float * __restrict__ dst,
         const int K, const int M, const int RG, const int64_t w_stride, const int64_t y_stride, const int64_t d_stride,
-        const float * add, const int64_t a_stride) { // add: an addend of dst's shape (may be dst itself) or nullptr
+        const float * add, const int64_t a_stride, const int swz) { // add: an addend of dst's shape (may be dst itself) or nullptr
     constexpr bool MIN = type != GGML_TYPE_IQ4_XS;
+    // swz: XOR swizzle of the 16-byte activation units inside each 128-byte chunk (bit 3 of the unit index flips bit 1 / 2
+    // / 0 of it for q4_K+q5_K / q6_K / iq4_xs): the 8 lanes of a ds_read_b128 pass read units 16k + {0,1,4,5,8,9,12,13}
+    // (q4_K/q5_K), {0..3, 8..11} (q6_K), {0,2,..,14} (iq4_xs), i.e. 2 per bank group; swizzled, one each
+    constexpr int SWZ = type == GGML_TYPE_Q6_K ? 4 : type == GGML_TYPE_IQ4_XS ? 1 : 2;
+    const int swzx = swz ? SWZ : 0;
+    const auto su = [swzx](const int u) { return u ^ (((u >> 3) & 1)*swzx); };
     extern __shared__ int4 kqmv_lds[];
     const int nyb = K / QK8_1;
     int8_t * yq   = (int8_t *) kqmv_lds;      // NT x K int8
@@ -277,9 +283,9 @@ static __global__ void gcn_kq_mv(const char * __restrict__ W, const block_q8_1 *
         for (int k = 0; k < 8; ++k) {
             v[k] = src[1 + k];
         }
-        int4 * dq = (int4 *) (yq + t*K + 32*j);
-        dq[0] = make_int4(v[0], v[1], v[2], v[3]);
-        dq[1] = make_int4(v[4], v[5], v[6], v[7]);
+        int4 * dq = (int4 *) (yq + t*K);
+        dq[su(2*j    )] = make_int4(v[0], v[1], v[2], v[3]);
+        dq[su(2*j + 1)] = make_int4(v[4], v[5], v[6], v[7]);
         yd[t*nyb + j] = __low2float(bq->ds);
         if constexpr (MIN) {
             int s0 = 0, s1 = 0;
@@ -311,8 +317,8 @@ static __global__ void gcn_kq_mv(const char * __restrict__ W, const block_q8_1 *
         const auto accum = [&](const kqmv_item & r) {
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
-                const int4 A = *(const int4 *) (yq + t*K + 16*r.ra);
-                const int4 B = *(const int4 *) (yq + t*K + 16*r.rb);
+                const int4 A = ((const int4 *) (yq + t*K))[su(r.ra)];
+                const int4 B = ((const int4 *) (yq + t*K))[su(r.rb)];
                 int sa = 0, sb = 0;
                 sa = ggml_cuda_dp4a(r.qa[0], A.x, sa); sa = ggml_cuda_dp4a(r.qa[1], A.y, sa);
                 sa = ggml_cuda_dp4a(r.qa[2], A.z, sa); sa = ggml_cuda_dp4a(r.qa[3], A.w, sa);
@@ -824,6 +830,8 @@ void ggml_cuda_gcn_kq_matvec(ggml_backend_cuda_context & ctx, const ggml_tensor 
         CUDA_CHECK(cudaGetLastError());
         return;
     }
+    // GGML_CUDA_GCN_KQ_MV_SWZ (default 1): XOR swizzle of the LDS activation units (bank conflicts, see gcn_kq_mv)
+    static const int kqmv_swz = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MV_SWZ"); return e ? atoi(e) : 1; }();
     const int nit = (int) (K / QK_K)*8;
     // lanes per row: about 8 items per lane (one item = 32 values)
     const int lpr = lpr_env ? lpr_env : nit >= 512 ? 64 : nit >= 256 ? 32 : nit >= 96 ? 16 : 8;
@@ -843,7 +851,7 @@ void ggml_cuda_gcn_kq_matvec(ggml_backend_cuda_context & ctx, const ggml_tensor 
         const float * at = add ? (const float *) add->data + t0*as : nullptr;
         const dim3 grid((unsigned) ((groups + rg - 1)/rg));
 #define KQMV(T_, NT_, L_) gcn_kq_mv<T_, NT_, L_><<<grid, 256, smem, stream>>>((const char *) src0->data, yt, dt, (int) K, (int) M, rg, \
-            src0->nb[1], ys, ds, at, as)
+            src0->nb[1], ys, ds, at, as, kqmv_swz)
 #define KQMV_L(T_, NT_) switch (lpr) { case 64: KQMV(T_, NT_, 64); break; case 32: KQMV(T_, NT_, 32); break; \
             case 16: KQMV(T_, NT_, 16); break; default: KQMV(T_, NT_, 8); break; }
 #define KQMV_N(T_) switch (nt) { case 1: KQMV_L(T_, 1) break; case 2: KQMV_L(T_, 2) break; case 3: KQMV_L(T_, 3) break; \
