@@ -10031,10 +10031,22 @@ static bool ggml_backend_cuda_comm_chain_compute(void * comm_ctx_v, int n_sub, g
             if (!same || fe.cg[0]->instance == nullptr || fe.cg[1]->instance == nullptr || fe.n_parts != 1) {
                 continue;
             }
+            // GGML_CHAIN_TIMING=1: host time of each GPU's launch call on this path (GPU 1's graph starts after GPU 0's
+            // launch returns)
+            static const bool ft_on = [] { const char * e = getenv("GGML_CHAIN_TIMING"); return e && atoi(e) != 0; }();
+            static int64_t ft_l[2] = {0, 0}; static int ft_n = 0;
             for (int j = 0; j < 2; ++j) {
+                const int64_t t0 = ft_on ? ggml_time_us() : 0;
                 auto * ctx = (ggml_backend_cuda_context *) comm->backends[j]->context;
                 ggml_cuda_set_device(ctx->device);
                 CUDA_CHECK(cudaGraphLaunch(fe.cg[j]->instance, ctx->stream()));
+                if (ft_on) {
+                    ft_l[j] += ggml_time_us() - t0;
+                }
+            }
+            if (ft_on && ++ft_n % 1024 == 0) {
+                fprintf(stderr, "chain fast launch/1024: gpu0 %.1f us, gpu1 %.1f us\n", ft_l[0]/1024.0, ft_l[1]/1024.0);
+                ft_l[0] = ft_l[1] = 0;
             }
             return true;
         }
