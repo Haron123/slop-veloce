@@ -272,7 +272,7 @@ static __global__ void gcn_kq_mv(const char * __restrict__ W, const block_q8_1 *
     const int nyb = K / QK8_1;
     int8_t * yq   = (int8_t *) kqmv_lds;      // NT x K int8
     float  * yd   = (float *) (yq + NT*K);    // NT x K/32 q8_1 scales
-    int    * ysum = (int *) (yd + NT*nyb);    // NT x K/16 run sums
+    float  * ysum = (float *) (yd + NT*nyb);  // NT x K/16 run sums (int sums, exact as float: one conversion here, not per use)
     for (int i = threadIdx.x; i < NT*nyb; i += 256) {
         const int t = i / nyb;
         const int j = i - t*nyb;
@@ -294,8 +294,8 @@ static __global__ void gcn_kq_mv(const char * __restrict__ W, const block_q8_1 *
                 s0 = ggml_cuda_dp4a(v[k],     0x01010101, s0);
                 s1 = ggml_cuda_dp4a(v[k + 4], 0x01010101, s1);
             }
-            ysum[t*2*nyb + 2*j]     = s0;
-            ysum[t*2*nyb + 2*j + 1] = s1;
+            ysum[t*2*nyb + 2*j]     = (float) s0;
+            ysum[t*2*nyb + 2*j + 1] = (float) s1;
         }
     }
     __syncthreads();
