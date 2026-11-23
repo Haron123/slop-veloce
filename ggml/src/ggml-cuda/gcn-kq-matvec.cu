@@ -135,6 +135,18 @@ static __device__ __forceinline__ void kqmv_unpack(const char * __restrict__ row
 
 // q4_K / q5_K (as moe_coal_kq_item): item = 16 bytes of qs, low nibbles = 16 values of sub-block 2p, high nibbles = the
 // same 16 positions of sub-block 2p + 1 (q5_K: 5th bits from qh)
+// q4_K / q5_K 6-bit scale and min of sub-block s_ (0..7) from the header (d, dmin, scales[12] = hd.y .. hd.w), by
+// shifts and selects (component selection by a runtime index went through scratch memory)
+static __device__ __forceinline__ void kqmv_scmin(const int4 hd, const int s_, int & sc, int & mn) {
+    const int j  = 8*(s_ & 3);
+    const int y_ = (hd.y >> j) & 0xFF;
+    const int z_ = (hd.z >> j) & 0xFF;
+    const int w_ = (hd.w >> j) & 0xFF;
+    const bool lo = s_ < 4;
+    sc = lo ? y_ & 63 : (w_ & 0xF) | ((y_ >> 6) << 4);
+    mn = lo ? z_ & 63 : (w_ >>  4) | ((z_ >> 6) << 4);
+}
+
 template <bool Q5>
 static __device__ __forceinline__ void kqmv_decode_q45k(const char * __restrict__ row, const int it, kqmv_item & r) {
     constexpr int SB = Q5 ? sizeof(block_q5_K) : sizeof(block_q4_K);
@@ -163,21 +175,11 @@ static __device__ __forceinline__ void kqmv_decode_q45k(const char * __restrict_
     }
     const float d    = __half2float(__ushort_as_half((unsigned short) (hd.x & 0xFFFF)));
     const float dmin = __half2float(__ushort_as_half((unsigned short) ((unsigned) hd.x >> 16)));
-    auto sc8 = [&](const int k) {
-        const int w = k < 4 ? hd.y : (k < 8 ? hd.z : hd.w);
-        return (w >> (8*(k & 3))) & 0xFF;
-    };
+    // the same 6-bit scales / mins as the byte-wise lookup (scales[s_], [s_ + 4], [s_ - 4]), by kqmv_scmin's shifts
     int sc[2], mn[2];
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
-        const int s_ = 2*p + t;
-        if (s_ < 4) {
-            sc[t] = sc8(s_) & 63;
-            mn[t] = sc8(s_ + 4) & 63;
-        } else {
-            sc[t] = (sc8(s_ + 4) & 0xF) | ((sc8(s_ - 4) >> 6) << 4);
-            mn[t] = (sc8(s_ + 4) >>  4) | ((sc8(s_    ) >> 6) << 4);
-        }
+        kqmv_scmin(hd, 2*p + t, sc[t], mn[t]);
     }
     r.fa = d*sc[0];    r.fb = d*sc[1];
     r.ma = dmin*mn[0]; r.mb = dmin*mn[1];
@@ -391,17 +393,6 @@ static __global__ void gcn_kq_mv(const char * __restrict__ W, const block_q8_1 *
     }
 }
 
-// q4_K / q5_K 6-bit scale and min of sub-block s_ (0..7) from the header (d, dmin, scales[12] = hd.y .. hd.w), by
-// shifts and selects (component selection by a runtime index went through scratch memory)
-static __device__ __forceinline__ void kqmv_scmin(const int4 hd, const int s_, int & sc, int & mn) {
-    const int j  = 8*(s_ & 3);
-    const int y_ = (hd.y >> j) & 0xFF;
-    const int z_ = (hd.z >> j) & 0xFF;
-    const int w_ = (hd.w >> j) & 0xFF;
-    const bool lo = s_ < 4;
-    sc = lo ? y_ & 63 : (w_ & 0xF) | ((y_ >> 6) << 4);
-    mn = lo ? z_ & 63 : (w_ >>  4) | ((z_ >> 6) << 4);
-}
 
 // One token, q4_K / q5_K (GGML_CUDA_GCN_KQ_MV1=0: MMVQ): 4 lanes per super-block, lane p takes the sub-block pair (2p, 2p+1)
 // whole (32 bytes of qs, q5_K: all 32 bytes of qh, the 16-byte header), so the q8_1 block sums of the activation give
