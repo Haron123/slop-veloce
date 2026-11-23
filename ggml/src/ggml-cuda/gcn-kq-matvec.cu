@@ -774,8 +774,10 @@ bool ggml_cuda_gcn_kq_matvec_supported(int cc, const ggml_tensor * src0, const g
     // 32.3, q5_K 3072 x 2560 25.0 -> 16.2, q4_K 3072 x 2560 23.4 -> 14.4; q6_K 2560 x 3072 traced 22.5 -> 26.7 in the
     // server, so it stays on MMVQ); 256 rows stay on MMVQ (q6_K 6.6 vs 12.5)
     static const bool nt_env = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MV_NT"); return !e || atoi(e) != 0; }();
+    // GGML_CUDA_GCN_KQ_MV_Q6K_KMAX: the largest q6_K K taken here at 2..4 tokens (default 2560)
+    static const int q6k_kmax = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MV_Q6K_KMAX"); return e ? atoi(e) : 2560; }();
     const bool kq_nt = nt_env && N >= 2 && M >= 2048 && small_lds &&
-        (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || (src0->type == GGML_TYPE_Q6_K && K <= 2560));
+        (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || (src0->type == GGML_TYPE_Q6_K && K <= q6k_kmax));
     const bool win = env == 2 || mv1 || K <= 1024 || (src0->type == GGML_TYPE_IQ4_XS && small_lds) ||
         (src0->type == GGML_TYPE_Q4_K && N >= 2 && M >= 4096 && small_lds) || kq_nt;
     return env && win && GGML_CUDA_CC_IS_GCN(cc) && kqmv_type_ok(src0->type) && N >= 1 && N <= 4 && K % QK_K == 0 &&
