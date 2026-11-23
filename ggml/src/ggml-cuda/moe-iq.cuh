@@ -430,6 +430,123 @@ static __global__ void moe_coal_iq(
     }
 }
 
+// Short rows without a gate/up pair (Qwen3.8's expert down projections at -sm tensor: K 320, 10 items per row): moe_coal_iq
+// spends most of its VALU on per-row work (addresses, prologue, the LPR-lane shuffle reduction) for ~1.25 items per lane.
+// Here a lane takes a whole row: it sums the items as the VL lanes of moe_coal_iq would (lane s: items s, s + VL, ..., in
+// order, from 0.0f) and then combines the VL partials in the order of moe_coal_iq's xor butterfly as seen by lane 0, so
+// every row gets the same value (bit-identical). GGML_CUDA_MOE_IQ_RPL=0: off
+template <ggml_type type, int VL, int P>
+__launch_bounds__(256)
+static __global__ void moe_coal_iq_rpl(
+        const char * __restrict__ vg, const block_q8_1 * __restrict__ vy, float * __restrict__ dst,
+        const int ncols_x, const int nrows_x, const int64_t sg_row, const int64_t sg_exp,
+        const int64_t stride_col_y, const int n_expert_used, const int64_t s1_dst, const int64_t s2_dst, const moe_direct_t direct) {
+    constexpr bool X2 = type == GGML_TYPE_IQ2_XS;
+    constexpr bool I4 = type == GGML_TYPE_IQ4_XS;
+    constexpr bool XX = type == GGML_TYPE_IQ2_XXS;
+    constexpr bool NL = type == GGML_TYPE_IQ4_NL;
+    constexpr bool Q20 = type == GGML_TYPE_Q2_0;
+    constexpr bool I2S = type == GGML_TYPE_IQ2_S;
+    constexpr bool I3S = type == GGML_TYPE_IQ3_S;
+    __shared__ uint2    g2[X2 ? 512 : XX ? 256 : I2S ? 1024 : 1];
+    __shared__ uint32_t g3[X2 || I4 || XX || NL || Q20 || I2S ? 1 : I3S ? 512 : 256];
+    __shared__ uint2    sg[I4 || NL || Q20 ? 1 : I2S || I3S ? 256 : 128];
+    extern __shared__ int4 ys_raw[];
+    block_q8_1 * ys = (block_q8_1 *) ys_raw;
+
+    const int slot   = blockIdx.y;
+    const int expert = direct.ids[(slot / n_expert_used)*direct.s1 + slot % n_expert_used];
+    const int nyb    = ncols_x / QK8_1;
+    if constexpr (X2) {
+        for (int i = threadIdx.x; i < 512; i += 256) {
+            const uint64_t g = iq2xs_grid[i];
+            g2[i] = make_uint2((uint32_t) g, (uint32_t) (g >> 32));
+        }
+    } else if constexpr (XX) {
+        const uint64_t g = iq2xxs_grid[threadIdx.x];
+        g2[threadIdx.x] = make_uint2((uint32_t) g, (uint32_t) (g >> 32));
+    } else if constexpr (I2S) {
+        for (int i = threadIdx.x; i < 1024; i += 256) {
+            const uint64_t g = iq2s_grid[i];
+            g2[i] = make_uint2((uint32_t) g, (uint32_t) (g >> 32));
+        }
+    } else if constexpr (!I4 && !NL && !Q20) {
+        if constexpr (I3S) {
+            for (int i = threadIdx.x; i < 512; i += 256) {
+                g3[i] = iq3s_grid[i];
+            }
+        } else {
+            g3[threadIdx.x] = iq3xxs_grid[threadIdx.x];
+        }
+    }
+    if ((I2S || I3S || (!I4 && !NL && !Q20 && threadIdx.x < 128))) {
+        const uint32_t s = I2S || I3S ? threadIdx.x : ksigns_iq2xs[threadIdx.x];
+        uint32_t lo = 0, hi = 0;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            lo |= ((s >> b)       & 1u) ? (0xFFu << (8*b)) : 0u;
+            hi |= ((s >> (b + 4)) & 1u) ? (0xFFu << (8*b)) : 0u;
+        }
+        sg[threadIdx.x] = make_uint2(lo, hi);
+    }
+    {
+        const int * src = (const int *) (vy + (int64_t) (slot / direct.y_div)*stride_col_y);
+        int * d = (int *) ys;
+        for (int i = threadIdx.x; i < nyb*(int) (sizeof(block_q8_1)/4); i += 256) {
+            d[i] = src[i];
+        }
+    }
+    __syncthreads();
+
+    // P lanes per row; lane p holds the virtual lanes p + P*j (j < VL/P)
+    constexpr int J = VL/P;
+    const int p   = threadIdx.x % P;
+    const int row = blockIdx.x*(256/P) + threadIdx.x / P;
+    if (row >= nrows_x) {
+        return; // whole lane groups (P divides 64)
+    }
+    const char * rg = vg + expert*sg_exp + row*sg_row;
+    float v[J];
+#pragma unroll
+    for (int j = 0; j < J; ++j) {
+        v[j] = 0.0f;
+    }
+    for (int k0 = 0; k0 < nyb; k0 += VL) {
+        moe_iq_raw r[J];
+#pragma unroll
+        for (int j = 0; j < J; ++j) {
+            const int it = k0 + p + P*j;
+            if (it < nyb) {
+                r[j] = moe_iq_load<type>(rg, it);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < J; ++j) {
+            const int it = k0 + p + P*j;
+            if (it < nyb) {
+                v[j] += moe_iq_dot<type>(r[j], ys, it, g2, g3, sg);
+            }
+        }
+    }
+    // moe_coal_iq's xor butterfly as seen by lane 0: the steps off >= P combine virtual lanes held by the same lane
+    // (s, s + off), the steps off < P go across the P lanes (own + other, as there)
+#pragma unroll
+    for (int off = VL/2; off >= P; off >>= 1) {
+#pragma unroll
+        for (int j = 0; j < off/P; ++j) {
+            v[j] = v[j] + v[j + off/P];
+        }
+    }
+    float a = v[0];
+#pragma unroll
+    for (int off = P/2; off > 0; off >>= 1) {
+        a += __shfl_xor(a, off, P);
+    }
+    if (p == 0) {
+        dst[(slot / n_expert_used)*s2_dst + (slot % n_expert_used)*s1_dst + row] = a;
+    }
+}
+
 // One token (every slot reads the same activation row): moe_coal_iq gave each (row group, slot) its own block, so the
 // table + activation staging was paid by every block and a decode MUL_MAT_ID (6..8 slots of 512 rows) ran ~100 blocks:
 // 1.5 waves per SIMD, latency bound (gfx906: the per-item work is ~76 VALU + ~14 LDS for 32 values). Here a grid of a
@@ -596,6 +713,20 @@ static void moe_iq_flat_go(const moe_iq_args & a, const int lpr, const int pf, c
 
 template <ggml_type type, bool GLU>
 static void moe_iq_coal_go(const moe_iq_args & a, const int lpr, const int rg) {
+    static const int rpl_env = [] { const char * e = getenv("GGML_CUDA_MOE_IQ_RPL"); return e ? atoi(e) : 4; }();
+    // GGML_CUDA_MOE_IQ_RPL = lanes per row (1 / 2 / 4) for the short-row single projections, 0 off
+    if (!GLU && rpl_env && lpr == 8 && a.ne00/QK8_1 <= 32) {
+        auto gorpl = [&](auto kern, int P) {
+            kern<<<dim3((a.ne01 + 256/P - 1)/(256/P), a.n_slots), 256, a.shm, a.stream>>>(a.vg, a.vy, a.dst,
+                (int) a.ne00, (int) a.ne01, a.sg_row, a.sg_exp, a.s_col, (int) a.n_used, a.s1_dst, a.s2_dst, a.dr);
+        };
+        switch (rpl_env) {
+            case 1:  gorpl(moe_coal_iq_rpl<type, 8, 1>, 1); break;
+            case 2:  gorpl(moe_coal_iq_rpl<type, 8, 2>, 2); break;
+            default: gorpl(moe_coal_iq_rpl<type, 8, 4>, 4); break;
+        }
+        return;
+    }
     auto go = [&](auto kern, int l, int r) {
         const int rows_pb = (256/l)*r;
         kern<<<dim3((a.ne01 + rows_pb - 1)/rows_pb, a.n_slots), 256, a.shm, a.stream>>>(a.vg, a.vu, a.vy, a.dst,
