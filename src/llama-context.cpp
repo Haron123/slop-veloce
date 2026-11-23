@@ -2094,28 +2094,31 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 
 // LLAMA_DECODE_PHASES=N: for batches of 2..8 tokens of a context without ctx_other (the target), every N calls the mean host time from decode() entry to the first
 // process_ubatch, inside process_ubatch, and after it until decode() returns
+// (also the drafter's 1-token decodes, a context with ctx_other, reported apart)
 struct llama_decode_phases {
     int every = [] { const char * e = getenv("LLAMA_DECODE_PHASES"); return e ? atoi(e) : 0; }();
-    int64_t n = 0, t_pre = 0, t_proc = 0, t_post = 0;
+    int64_t n[2] = {0, 0}, t_pre[2] = {0, 0}, t_proc[2] = {0, 0}, t_post[2] = {0, 0};
 };
 static llama_decode_phases g_dph;
 struct llama_decode_phases_guard {
-    bool on; int64_t t0, t1 = 0, t2 = 0;
+    bool on; int64_t t0; int c; int64_t t1 = 0, t2 = 0;
     ~llama_decode_phases_guard() {
         if (!on || t1 == 0 || t2 == 0) { return; }
         const int64_t t3 = ggml_time_us();
-        g_dph.t_pre += t1 - t0; g_dph.t_proc += t2 - t1; g_dph.t_post += t3 - t2;
-        if (++g_dph.n % g_dph.every == 0) {
-            fprintf(stderr, "decode phases (2..8 tokens, %lld calls): pre %.3f ms, process_ubatch %.3f ms, post %.3f ms\n",
-                (long long) g_dph.n, g_dph.t_pre/1e3/g_dph.n, g_dph.t_proc/1e3/g_dph.n, g_dph.t_post/1e3/g_dph.n);
-            g_dph.n = g_dph.t_pre = g_dph.t_proc = g_dph.t_post = 0;
+        g_dph.t_pre[c] += t1 - t0; g_dph.t_proc[c] += t2 - t1; g_dph.t_post[c] += t3 - t2;
+        if (++g_dph.n[c] % g_dph.every == 0) {
+            fprintf(stderr, "decode phases (%s, %lld calls): pre %.3f ms, process_ubatch %.3f ms, post %.3f ms\n",
+                c ? "drafter 1 token" : "target 2..8 tokens", (long long) g_dph.n[c], g_dph.t_pre[c]/1e3/g_dph.n[c],
+                g_dph.t_proc[c]/1e3/g_dph.n[c], g_dph.t_post[c]/1e3/g_dph.n[c]);
+            g_dph.n[c] = g_dph.t_pre[c] = g_dph.t_proc[c] = g_dph.t_post[c] = 0;
         }
     }
 };
 
 int llama_context::decode(const llama_batch & batch_inp) {
-    llama_decode_phases_guard dph { g_dph.every > 0 && batch_inp.n_tokens >= 2 && batch_inp.n_tokens <= 8 && cparams.ctx_other == nullptr,
-                                    g_dph.every > 0 ? ggml_time_us() : 0 };
+    const bool dph_tgt = batch_inp.n_tokens >= 2 && batch_inp.n_tokens <= 8 && cparams.ctx_other == nullptr;
+    const bool dph_dft = batch_inp.n_tokens == 1 && cparams.ctx_other != nullptr;
+    llama_decode_phases_guard dph { g_dph.every > 0 && (dph_tgt || dph_dft), g_dph.every > 0 ? ggml_time_us() : 0, dph_dft ? 1 : 0 };
     // MTP hook batches carry both token (next-token id) and embd (h_nextn row),
     // so accept either present rather than requiring exactly one.
     GGML_ASSERT(batch_inp.token || batch_inp.embd);
