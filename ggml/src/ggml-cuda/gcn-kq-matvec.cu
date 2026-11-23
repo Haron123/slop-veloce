@@ -769,8 +769,15 @@ bool ggml_cuda_gcn_kq_matvec_supported(int cc, const ggml_tensor * src0, const g
     // GGML_CUDA_GCN_KQ_MV=2: every supported shape (experiments)
     const bool small_lds = (double) N*K*1.375 <= 24*1024;
     const bool mv1 = kqmv1_ok(src0, N);
+    // GGML_CUDA_GCN_KQ_MV_NT (default 1): q4_K / q5_K at 2..4 tokens with >= 2048 rows, q6_K there only up to K 2560
+    // (Qwen3.8's -sm tensor mixer matvecs at the 3-token MTP verify, gfx906 us MMVQ -> here: q6_K 5120 x 2560 39.4 ->
+    // 32.3, q5_K 3072 x 2560 25.0 -> 16.2, q4_K 3072 x 2560 23.4 -> 14.4; q6_K 2560 x 3072 traced 22.5 -> 26.7 in the
+    // server, so it stays on MMVQ); 256 rows stay on MMVQ (q6_K 6.6 vs 12.5)
+    static const bool nt_env = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MV_NT"); return !e || atoi(e) != 0; }();
+    const bool kq_nt = nt_env && N >= 2 && M >= 2048 && small_lds &&
+        (src0->type == GGML_TYPE_Q4_K || src0->type == GGML_TYPE_Q5_K || (src0->type == GGML_TYPE_Q6_K && K <= 2560));
     const bool win = env == 2 || mv1 || K <= 1024 || (src0->type == GGML_TYPE_IQ4_XS && small_lds) ||
-        (src0->type == GGML_TYPE_Q4_K && N >= 2 && M >= 4096 && small_lds);
+        (src0->type == GGML_TYPE_Q4_K && N >= 2 && M >= 4096 && small_lds) || kq_nt;
     return env && win && GGML_CUDA_CC_IS_GCN(cc) && kqmv_type_ok(src0->type) && N >= 1 && N <= 4 && K % QK_K == 0 &&
         K <= 32768 && src0->ne[1] <= INT_MAX && src0->ne[2] == 1 && src0->ne[3] == 1 && src1->ne[2] == 1 && src1->ne[3] == 1 &&
         ggml_is_contiguous(src0) && src0->nb[1] % al == 0 && ((uintptr_t) src0->data) % al == 0 &&
