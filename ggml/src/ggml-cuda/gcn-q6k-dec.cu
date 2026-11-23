@@ -294,9 +294,10 @@ static int q6d_pick_lpr(const int nit) {
 bool ggml_cuda_gcn_q6k_dec_supported(int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     static const bool env = [] { const char * e = getenv("GGML_CUDA_Q6K_DEC"); return !e || atoi(e) != 0; }();
     // GGML_CUDA_Q6K_DEC_NT: 2..4 tokens too (gcn_q6k_dec_nt, the MTP verify); 0 = MMVQ there
-    // default on from K 2561 (Qwen3.8's ssm_out / attn_output per device, K 3072 at 2..4 tokens: MMVQ 25.6 -> 23.4 us,
-    // server at 150 W verify -0.05 ms over 3 pairs; rounding class); K <= 2560 goes to gcn_kq_mv
-    static const bool nt_env = [] { const char * e = getenv("GGML_CUDA_Q6K_DEC_NT"); return !e || atoi(e) != 0; }();
+    // opt-in (GGML_CUDA_Q6K_DEC_NT=1; K from 2561: Qwen3.8's ssm_out / attn_output per device, K 3072 at 2..4 tokens:
+    // MMVQ 25.6 -> 23.4 us, server at 150 W verify -0.05 ms over 3 pairs). Rounding class: as the default it changed the
+    // mtpavg texts and the long i2c text drafted worse (acceptance 72 -> 65%, suite 109.25 -> 107.27 t/s)
+    static const bool nt_env = [] { const char * e = getenv("GGML_CUDA_Q6K_DEC_NT"); return e && atoi(e) != 0; }();
     // GGML_CUDA_Q6K_DEC_NT_KMIN: 2..4 tokens here only from this K on (default 2561)
     static const int nt_kmin = [] { const char * e = getenv("GGML_CUDA_Q6K_DEC_NT_KMIN"); return e ? atoi(e) : 2561; }();
     const int64_t K = src0->ne[0];
