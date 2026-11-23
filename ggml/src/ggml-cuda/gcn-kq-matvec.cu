@@ -524,7 +524,7 @@ template <ggml_type TYPE, int R, bool GLU, int NT>
 __launch_bounds__(256)
 static __global__ void gcn_kq_mvs(const char * __restrict__ W, const char * __restrict__ Wg, const block_q8_1 * __restrict__ y,
         float * __restrict__ dst, const int nsb, const int M, const int64_t w_stride, const int64_t y_stride, const int64_t d_stride,
-        const float glu_limit) {
+        const float glu_limit, const int ps) {
     constexpr bool Q5 = TYPE == GGML_TYPE_Q5_K;
     constexpr bool I4 = TYPE == GGML_TYPE_IQ4_XS; // 136-byte blocks: d, scales_h, scales_l[4], qs[128]; no mins
     typedef int kqmvs_i4a __attribute__((ext_vector_type(4), aligned(4)));
@@ -533,14 +533,17 @@ static __global__ void gcn_kq_mvs(const char * __restrict__ W, const char * __re
     extern __shared__ int4 kqmvs_lds[];
     const int K   = nsb*QK_K;
     const int nyb = K/QK8_1;
-    int8_t  * yq = (int8_t *) kqmvs_lds;          // NT x K int8
-    half2   * yd = (half2 *) (yq + NT*K);         // NT x K/32 (d, sum)
+    // ps: LDS bytes per pair of q8_1 blocks (64, or 80 = 16 bytes of padding): a lane reads the 64-byte pair at
+    // 256*sb + 64*p, so unpadded all lanes of a ds_read_b128 pass hit 2 of the 8 16-byte bank groups
+    const int KT  = (nyb/2)*ps;                   // bytes per token row
+    int8_t  * yq = (int8_t *) kqmvs_lds;          // NT x KT int8
+    half2   * yd = (half2 *) (yq + NT*KT);        // NT x K/32 (d, sum)
     for (int i = threadIdx.x; i < NT*nyb; i += 256) {
         const int t = i / nyb;
         const int j = i - t*nyb;
         const block_q8_1 * bq = y + t*y_stride + j;
         const int * src = (const int *) bq;
-        int4 * dq = (int4 *) (yq + t*K + 32*j);
+        int4 * dq = (int4 *) (yq + t*KT + (j/2)*ps + 32*(j & 1));
         dq[0] = make_int4(src[1], src[2], src[3], src[4]);
         dq[1] = make_int4(src[5], src[6], src[7], src[8]);
         yd[t*nyb + j] = bq->ds;
@@ -626,7 +629,7 @@ static __global__ void gcn_kq_mvs(const char * __restrict__ W, const char * __re
             const int ja = sb*8 + 2*p; // q8_1 block of sub-block 2p (2p + 1: ja + 1)
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
-                const int4 * ya = (const int4 *) (yq + t*K + 32*ja);
+                const int4 * ya = (const int4 *) (yq + t*KT + (ja/2)*ps);
                 const int4 a0 = ya[0], a1 = ya[1], b0 = ya[2], b1 = ya[3];
                 const float2 dsa = __half22float2(yd[t*nyb + ja]);
                 const float2 dsb = __half22float2(yd[t*nyb + ja + 1]);
@@ -693,13 +696,17 @@ static void kqmv1_launch(const ggml_type type, const char * W, const char * Wg, 
     static const int mvs_bpc_env = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MVS_BPC"); return e ? atoi(e) : 0; }();
     const int mvs_bpc = mvs_bpc_env ? mvs_bpc_env : huge ? 16 : 2;
     const size_t mvs_lds = (size_t) N*(nsb*QK_K + (nsb*QK_K/QK8_1)*sizeof(half2));
+    // GGML_CUDA_GCN_KQ_MVS_PAD (default 1): 16 bytes of LDS padding per 64-byte activation pair (bank conflicts)
+    static const int mvs_pad = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MVS_PAD"); return e ? atoi(e) : 1; }();
+    const int mvs_ps = mvs_pad ? 80 : 64;
+    const size_t mvs_lds_alloc = (size_t) N*((nsb*QK_K/64)*mvs_ps + (nsb*QK_K/QK8_1)*sizeof(half2));
     // large matrices only (>= 16M weights): on small ones the LDS copy costs more than it saves (2 tokens, q5_K: 4096 x 2048
     // 16.1 -> 17.3 us, 512 x 4096 6.4 -> 6.8; 2048 x 4096 15.3 -> 14.6)
     if (mvs_env && N >= 2 && mvs_lds <= 32*1024 && M*(int64_t) nsb*QK_K >= 16*1024*1024) {
         const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
         const int ngroups = (int) ((M + 4*R - 1)/(4*R));
         const dim3 grid_s((unsigned) std::min(ngroups, mvs_bpc*nsm));
-#define KQMVS(T_, R_, NT_) gcn_kq_mvs<T_, R_, GLU, NT_><<<grid_s, 256, mvs_lds, st>>>(W, Wg, yq, dst, nsb, (int) M, w_stride, y_stride, d_stride, glu_limit)
+#define KQMVS(T_, R_, NT_) gcn_kq_mvs<T_, R_, GLU, NT_><<<grid_s, 256, mvs_lds_alloc, st>>>(W, Wg, yq, dst, nsb, (int) M, w_stride, y_stride, d_stride, glu_limit, mvs_ps)
 #define KQMVS_R(T_, NT_) switch (R) { case 1: KQMVS(T_, 1, NT_); break; case 2: KQMVS(T_, 2, NT_); break; \
         default: KQMVS(T_, 4, NT_); break; }
 #define KQMVS_N(T_) switch (N) { case 2: KQMVS_R(T_, 2) break; case 3: KQMVS_R(T_, 3) break; default: KQMVS_R(T_, 4) break; }
