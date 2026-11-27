@@ -4,33 +4,6 @@
 #include "mmvf.cuh"
 #include "convert.cuh"
 
-// reduce-scatter of M column sums over the 64 lanes of a wave: at each butterfly level (32 .. 1) a lane keeps half of
-// its columns (the lower half when its level bit is 0; an odd count keeps the middle one on both sides) and adds the
-// partner's matching value, which the partner sends because it drops that column. Every kept value is own + partner of
-// the same operands as warp_reduce_sum<64> per column, so the result is the same bits; col is this lane's column.
-template <int M, int O>
-static __device__ __forceinline__ float mmvf_rs64(const float (&v)[M], const int lane, int & col) {
-    if constexpr (O == 0) {
-        static_assert(M == 1, "mmvf_rs64: more columns than lanes");
-        return v[0];
-    } else if constexpr (M == 1) {
-        const float a[1] = { v[0] + __shfl_xor(v[0], O, 64) };
-        return mmvf_rs64<1, O/2>(a, lane, col);
-    } else {
-        constexpr int H = (M + 1)/2; // columns kept
-        constexpr int S = M/2;       // first column of the upper half
-        const bool b = lane & O;
-        float n[H];
-#pragma unroll
-        for (int j = 0; j < H; ++j) {
-            const float recv = __shfl_xor(b ? v[j] : v[S + j], O, 64);
-            n[j] = (b ? v[S + j] : v[j]) + recv;
-        }
-        col += b ? S : 0;
-        return mmvf_rs64<H, O/2>(n, lane, col);
-    }
-}
-
 template <typename T, typename type_acc, int ncols_dst, int block_size, bool has_fusion = false, bool is_multi_token_id = false>
 static __global__ void mul_mat_vec_f(
         const T * x_ptr, const float * y_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
@@ -431,7 +404,7 @@ static __global__ void mul_mat_vec_f(
             constexpr int NW = block_size/64;
             __shared__ float rs_buf[ncols_dst][NW];
             int col = 0;
-            const float v = mmvf_rs64<ncols_dst, 32>(sumf, tid % 64, col);
+            const float v = warp_reduce_scatter_sum64<ncols_dst, 32>(sumf, tid % 64, col);
             rs_buf[col][tid/64] = v;
             __syncthreads();
             if (tid >= ncols_dst) {

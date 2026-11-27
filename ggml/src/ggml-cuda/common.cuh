@@ -478,6 +478,33 @@ static __device__ __forceinline__ float warp_reduce_sum(float x) {
     return x;
 }
 
+// reduce-scatter of M column sums over the 64 lanes of a wave: at each butterfly level (32 .. 1) a lane keeps half of
+// its columns (the lower half when its level bit is 0; an odd count keeps the middle one on both sides) and adds the
+// partner's matching value, which the partner sends because it drops that column. Every kept value is own + partner of
+// the same operands as warp_reduce_sum<64> per column, so the result is the same bits; col is this lane's column.
+template <int M, int O>
+static __device__ __forceinline__ float warp_reduce_scatter_sum64(const float (&v)[M], const int lane, int & col) {
+    if constexpr (O == 0) {
+        static_assert(M == 1, "warp_reduce_scatter_sum64: more columns than lanes");
+        return v[0];
+    } else if constexpr (M == 1) {
+        const float a[1] = { v[0] + __shfl_xor(v[0], O, 64) };
+        return warp_reduce_scatter_sum64<1, O/2>(a, lane, col);
+    } else {
+        constexpr int H = (M + 1)/2; // columns kept
+        constexpr int S = M/2;       // first column of the upper half
+        const bool b = lane & O;
+        float n[H];
+#pragma unroll
+        for (int j = 0; j < H; ++j) {
+            const float recv = __shfl_xor(b ? v[j] : v[S + j], O, 64);
+            n[j] = (b ? v[S + j] : v[j]) + recv;
+        }
+        col += b ? S : 0;
+        return warp_reduce_scatter_sum64<H, O/2>(n, lane, col);
+    }
+}
+
 template<int width = WARP_SIZE>
 static __device__ __forceinline__ float2 warp_reduce_sum(float2 a) {
 #pragma unroll
