@@ -1846,6 +1846,61 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
             const llama_pos * P     = cp->pos_data();
             const bool        is_2d = ubatch->is_pos_2d();
             const uint32_t    win   = swa_type == LLAMA_SWA_TYPE_STANDARD ? n_swa : UINT32_MAX;
+            // text positions (no 2D compare): keep iff p0 <= p1 (and p1 - p0 < win), the same cells as the loop below
+            // as two unsigned compares, which the compiler vectorizes (~0.25 ms -> a few tens of us at 96K cells x 3
+            // tokens). LLAMA_KV_MASK_VEC=0: off
+            static const bool mask_vec = [] { const char * e = getenv("LLAMA_KV_MASK_VEC"); return !e || atoi(e) != 0; }();
+            // M-RoPE (2D positions, every ubatch of such a model): the strict compare in the vector pass, then the cells
+            // at the token's own position (p0 == p1, the only ones the 2D test decides) in a second scan
+            auto fill_vec = [&](auto * data, auto keep, auto drop) {
+                for (uint32_t i = 0; i < n_tokens; ++i) {
+                    const uint32_t p1  = (uint32_t) ubatch->pos[i];
+                    auto * __restrict__ row = data + n_kv*i;
+                    const uint32_t * __restrict__ P32 = (const uint32_t *) P;
+                    if (!is_2d) {
+                        if (win == UINT32_MAX) {
+                            for (int64_t j = 0; j < n_kv; ++j) {
+                                row[j] = P32[j] <= p1 ? keep : drop;
+                            }
+                        } else {
+                            for (int64_t j = 0; j < n_kv; ++j) {
+                                const uint32_t p0 = P32[j];
+                                row[j] = (p0 <= p1) & (p1 - p0 < win) ? keep : drop;
+                            }
+                        }
+                        continue;
+                    }
+                    if (win == UINT32_MAX) {
+                        for (int64_t j = 0; j < n_kv; ++j) {
+                            row[j] = P32[j] < p1 ? keep : drop;
+                        }
+                    } else {
+                        for (int64_t j = 0; j < n_kv; ++j) {
+                            const uint32_t p0 = P32[j];
+                            row[j] = (p0 < p1) & (p1 - p0 < win) ? keep : drop;
+                        }
+                    }
+                    const llama_pos p1_x = ubatch->pos[i + n_tokens*2];
+                    const llama_pos p1_y = ubatch->pos[i + n_tokens];
+                    for (int64_t j = 0; j < n_kv; ++j) {
+                        if (P32[j] == p1) {
+                            row[j] = cp->ext_get(j).is_2d_gt(p1_x, p1_y) ? drop : keep;
+                        }
+                    }
+                }
+            };
+            if (mask_vec) {
+                if (dst->type == GGML_TYPE_F16) {
+                    const ggml_fp16_t k16 = llama_cast<ggml_fp16_t>(0.0f), d16 = llama_cast<ggml_fp16_t>(-INFINITY);
+                    uint16_t ku, du;
+                    memcpy(&ku, &k16, 2);
+                    memcpy(&du, &d16, 2);
+                    fill_vec((uint16_t *) dst->data, ku, du);
+                } else {
+                    fill_vec((float *) dst->data, 0.0f, -INFINITY);
+                }
+                return;
+            }
             auto fill = [&](auto * data, auto keep, auto drop) {
                 for (uint32_t i = 0; i < n_tokens; ++i) {
                     const uint32_t  p1   = (uint32_t) ubatch->pos[i];
