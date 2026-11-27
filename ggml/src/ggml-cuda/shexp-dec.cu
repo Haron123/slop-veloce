@@ -114,6 +114,34 @@ static __device__ __forceinline__ void shexp_row_dot_nu(const char * __restrict_
     v[3] = nt > 3 ? warp_reduce_sum<WARP_SIZE>(s3) : 0.0f;
 }
 
+// shexp_row_dot_nu at 3 tokens (MTP verify) with the three sums reduce-scattered over the wave: the same per-token
+// accumulation, and the same bits as its three warp_reduce_sum (warp_reduce_scatter_sum64); col = this lane's token
+template <ggml_type type, int NB>
+static __device__ __forceinline__ float shexp_row_dot_nu3_rs(const char * __restrict__ row, const block_q8_1 * __restrict__ y,
+                                                             const int64_t sy, const int lane, int & col) {
+    constexpr int qk  = ggml_cuda_type_traits<type>::qk;
+    constexpr int qi  = ggml_cuda_type_traits<type>::qi;
+    constexpr int vdr = shexp_vdr<type>();
+    constexpr int bpi = vdr*WARP_SIZE/qi;
+    constexpr int nit = (NB + bpi - 1)/bpi;
+    const int kbx0 = lane/(qi/vdr);
+    const int iqs  = vdr*(lane % (qi/vdr));
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+#pragma unroll
+    for (int j = 0; j < nit; ++j) {
+        const int kbx = kbx0 + j*bpi;
+        if (kbx < NB) {
+            const block_q8_1 * yk = y + kbx*(qk/QK8_1);
+            s0 += shexp_vec_dot<type>(row, yk, kbx, iqs);
+            s1 += shexp_vec_dot<type>(row, yk + sy, kbx, iqs);
+            s2 += shexp_vec_dot<type>(row, yk + 2*sy, kbx, iqs);
+        }
+    }
+    const float a[3] = {s0, s1, s2};
+    col = 0;
+    return warp_reduce_scatter_sum64<3, WARP_SIZE/2>(a, lane, col);
+}
+
 // the same for nt (2..4) tokens whose q8_1 rows are sy blocks apart: a row's weight loads and decode are shared by the
 // tokens (the guarded per-token dots reuse token 0's loads); the sums go to v[0 .. nt-1], in every lane
 template <ggml_type type>
@@ -155,7 +183,9 @@ __launch_bounds__(256)
 static __global__ void shexp_gu_dec(
         const char * __restrict__ Wg, const char * __restrict__ Wu, const int64_t sg, const int64_t su, const int R, const int K,
         const block_q8_1 * __restrict__ y, const int64_t sy, const char * __restrict__ w1, const bool w1_bf16,
-        const float * __restrict__ x, const int64_t sx, float * __restrict__ gu, float * __restrict__ gdot, const int NT) {
+        const float * __restrict__ x, const int64_t sx, float * __restrict__ gu, float * __restrict__ gdot, const int NT_arg) {
+    const int  NT   = NT_arg & 0xFF;
+    const bool rs3  = (NT_arg >> 8) && NT == 3; // reduce-scatter of the 3 token sums (GGML_CUDA_SHEXP_RS)
     const int wave = threadIdx.x / WARP_SIZE;
     const int lane = threadIdx.x % WARP_SIZE;
     if (blockIdx.x == gridDim.x - 1) {
@@ -241,6 +271,16 @@ static __global__ void shexp_gu_dec(
     if (r >= 2*R) {
         return;
     }
+    if constexpr (MULTI && KU > 0) {
+        if (rs3) {
+            int col;
+            const float val = r < R ?
+                shexp_row_dot_nu3_rs<tg, 256*KU/ggml_cuda_type_traits<tg>::qk>(Wg + r*sg, y, sy, lane, col) :
+                shexp_row_dot_nu3_rs<tu, 256*KU/ggml_cuda_type_traits<tu>::qk>(Wu + (r - R)*su, y, sy, lane, col);
+            gu[col*2*R + r] = val; // every holder of a token's sum writes the same value
+            return;
+        }
+    }
     if constexpr (MULTI) {
         float v[4];
         if constexpr (KU > 0) {
@@ -292,7 +332,9 @@ __launch_bounds__(SHEXP_DOWN_NT)
 static __global__ void shexp_down_dec(
         const char * __restrict__ Wd, const int64_t sd, const int M, const int R, const float * __restrict__ gu,
         const float * __restrict__ gdot, const float * __restrict__ moe, float * __restrict__ out,
-        const float * __restrict__ experts, const float * __restrict__ ew, const int n_used, const int NT, const int dn_pf = 0) {
+        const float * __restrict__ experts, const float * __restrict__ ew, const int n_used, const int NT_arg, const int dn_pf = 0) {
+    const int  NT  = NT_arg & 0xFF;
+    const bool rs3 = (NT_arg >> 8) && NT == 3; // reduce-scatter of the 3 token sums (GGML_CUDA_SHEXP_RS)
     extern __shared__ block_q8_1 shexp_hq[]; // NT x R/32 blocks
     const int wave = threadIdx.x / WARP_SIZE;
     const int lane = threadIdx.x % WARP_SIZE;
@@ -333,6 +375,14 @@ static __global__ void shexp_down_dec(
     const int r = blockIdx.x*(SHEXP_DOWN_NT/WARP_SIZE) + wave;
     if (r >= M) {
         return;
+    }
+    if constexpr (MULTI && DNB > 0) {
+        if (rs3) {
+            int t;
+            const float val = shexp_row_dot_nu3_rs<td, DNB>(Wd + r*sd, shexp_hq, R/QK8_1, lane, t);
+            out[t*M + r] = moe[t*M + r] + val*(1.0f/(1.0f + expf(-gdot[t]))); // every holder writes the same value
+            return;
+        }
     }
     if constexpr (MULTI) {
         float v[4];
@@ -467,10 +517,12 @@ void ggml_cuda_shexp_dec(ggml_backend_cuda_context & ctx, const ggml_tensor * co
     // GGML_CUDA_SHEXP_KU_NT=0: 2..4 tokens (MTP verify) keep the generic loops
     static const bool ku_nt_env = [] { const char * e = getenv("GGML_CUDA_SHEXP_KU_NT"); return !e || atoi(e) != 0; }();
     const bool ku10_nt = ku10 && ku_nt_env;
+    // GGML_CUDA_SHEXP_RS (default 1): at 3 tokens the row sums by one reduce-scatter (bit 8 of the kernels' NT argument)
+    static const int shexp_rs = [] { const char * e = getenv("GGML_CUDA_SHEXP_RS"); return (!e || atoi(e) != 0) ? 256 : 0; }();
 #define SHEXP_GU(TG, TU) if (nt > 1 && ku10_nt) SHEXP_GU1(TG, TU, true, 10); else if (nt > 1) SHEXP_GU1(TG, TU, true, 0); \
         else if (ku10) SHEXP_GU1(TG, TU, false, 10); else SHEXP_GU1(TG, TU, false, 0)
 #define SHEXP_GU1(TG, TU, MU, KU) shexp_gu_dec<TG, TU, MU, KU><<<nb1, 256, 0, stream>>>((const char *) wg->data, (const char *) wu->data, wg->nb[1], \
-        wu->nb[1], R, K, yq_c, sy, (const char *) w1->data, w1->type == GGML_TYPE_BF16, x_c, sx, gu.get(), gdot, nt)
+        wu->nb[1], R, K, yq_c, sy, (const char *) w1->data, w1->type == GGML_TYPE_BF16, x_c, sx, gu.get(), gdot, nt | shexp_rs)
 #define SHEXP_GU_U(TG) switch (wu->type) { \
         case GGML_TYPE_Q4_K:   SHEXP_GU(TG, GGML_TYPE_Q4_K);   break; \
         case GGML_TYPE_Q5_K:   SHEXP_GU(TG, GGML_TYPE_Q5_K);   break; \
@@ -495,7 +547,7 @@ void ggml_cuda_shexp_dec(ggml_backend_cuda_context & ctx, const ggml_tensor * co
     // GGML_CUDA_SHEXP_DN_U=0: the generic row loop in the down kernel
     static const bool dn_u_env = [] { const char * e = getenv("GGML_CUDA_SHEXP_DN_U"); return !e || atoi(e) != 0; }();
 #define SHEXP_DN3(TD, MU, NB) shexp_down_dec<TD, MU, NB><<<nb2, SHEXP_DOWN_NT, smem, stream>>>((const char *) wd->data, wd->nb[1], M, R, \
-        gu.get(), gdot, moe_c, add_c, experts, ew, n_used, nt, (dn_pf && n_used <= WARP_SIZE) ? 1 : 0)
+        gu.get(), gdot, moe_c, add_c, experts, ew, n_used, nt | shexp_rs, (dn_pf && n_used <= WARP_SIZE) ? 1 : 0)
 #define SHEXP_DN(TD, MU) do { const int dnb = dn_u_env && R % ggml_cuda_type_traits<TD>::qk == 0 ? R/ggml_cuda_type_traits<TD>::qk : 0; \
         if (dnb == 10) SHEXP_DN3(TD, MU, 10); else if (dnb == 20) SHEXP_DN3(TD, MU, 20); else if (dnb == 40) SHEXP_DN3(TD, MU, 40); \
         else SHEXP_DN3(TD, MU, 0); } while (0)
