@@ -116,7 +116,7 @@ static __global__ void __launch_bounds__(64) spg_gather(
     const int col = valid ? idx[(int64_t) seq*cap + p] : 0;
     if (threadIdx.x < n_q) { // each query row keeps its own mask value (mval: listed with the cells, one row)
         mg[((int64_t) seq*n_q + threadIdx.x)*n_pad + p] = !valid ? __float2half(-INFINITY) :
-            mval ? mval[p] : mask[seq*s_mask_seq + threadIdx.x*s_mask_row + col];
+            mval ? mval[(int64_t) threadIdx.x*cap + p] : mask[seq*s_mask_seq + threadIdx.x*s_mask_row + col];
     }
     const int words = row_bytes / 4;
     for (int h = 0; h < n_kvh; ++h) {
@@ -156,7 +156,7 @@ static __global__ void __launch_bounds__(256) spg_gather16(
     const int col = valid ? idx[(int64_t) seq*cap + p] : 0;
     if (lane < n_q) {
         mg[((int64_t) seq*n_q + lane)*n_pad + p] = !valid ? __float2half(-INFINITY) :
-            mval ? mval[p] : mask[seq*s_mask_seq + lane*s_mask_row + col];
+            mval ? mval[(int64_t) lane*cap + p] : mask[seq*s_mask_seq + lane*s_mask_row + col];
     }
     const int w16   = row_bytes/16;      // 16-byte words of one head's row
     const int total = 2*n_kvh*w16;       // K then V, all heads
@@ -266,8 +266,114 @@ static __global__ void __launch_bounds__(1024) spg_list_topk(const int32_t * __r
     }
 }
 
+// MTP verify (n_q = 2..8 query rows, one sequence): the same list from the n_q top-k rows. One LDS bitmap per row (the
+// cells row q selected with a mask value > -inf); the list is their union in column order (spg_compact's list of the
+// masked rows) and mval[q][i] is row q's masked value of listed cell i: its mask value when q selected it, else -inf
+// (hc_qsa_mask + ADD give exactly these values: 0 + x = x in f16)
+static __global__ void __launch_bounds__(1024) spg_list_topk_nq(const int32_t * __restrict__ tk, const half * __restrict__ mask,
+        int32_t * __restrict__ idx, half * __restrict__ mval, int32_t * __restrict__ count, const int n_kv, const int width,
+        const int n_q, const int64_t tk_s1, const int64_t m_s1, const int cap) {
+    extern __shared__ unsigned long long sb[]; // [n_q][nwords]
+    __shared__ int s_wsum[16];
+    const int nwords = (n_kv + 63)/64;
+    for (int w = threadIdx.x; w < n_q*nwords; w += blockDim.x) {
+        sb[w] = 0ull;
+    }
+    __syncthreads();
+    const int n_all = n_q*width;
+    for (int k0 = 0; k0 < n_all; k0 += 8*(int) blockDim.x) {
+        int c[8], q[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int k = k0 + j*(int) blockDim.x + (int) threadIdx.x;
+            q[j] = k < n_all ? k / width : 0;
+            c[j] = k < n_all ? tk[q[j]*tk_s1 + (k - q[j]*width)] : -1;
+        }
+        float mv[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const bool ok = c[j] >= 0 && c[j] < n_kv;
+            mv[j] = ok ? __half2float(mask[q[j]*m_s1 + (ok ? c[j] : 0)]) : -INFINITY;
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            if (mv[j] > -INFINITY) {
+                atomicOr(&sb[q[j]*nwords + (c[j] >> 6)], 1ull << (c[j] & 63));
+            }
+        }
+    }
+    __syncthreads();
+    const int lane = threadIdx.x % 64;
+    const int wave = threadIdx.x / 64;
+    int base = 0;
+    for (int w0 = 0; w0 < nwords; w0 += blockDim.x) {
+        const int w = w0 + threadIdx.x;
+        unsigned long long word = 0ull;
+        if (w < nwords) {
+            for (int r = 0; r < n_q; ++r) {
+                word |= sb[r*nwords + w];
+            }
+        }
+        const int c = __popcll(word);
+        int incl = c;
+#pragma unroll
+        for (int off = 1; off < 64; off *= 2) {
+            const int v = __shfl_up(incl, off, 64);
+            incl += lane >= off ? v : 0;
+        }
+        if (lane == 63) {
+            s_wsum[wave] = incl;
+        }
+        __syncthreads();
+        int pos = base + incl - c;
+        int total = 0;
+        for (int j = 0; j < (int) (blockDim.x/64); ++j) {
+            pos   += j < wave ? s_wsum[j] : 0;
+            total += s_wsum[j];
+        }
+        for (unsigned long long m = word; m; m &= m - 1) {
+            if (pos < cap) {
+                idx[pos] = w*64 + __builtin_ctzll(m);
+            }
+            ++pos;
+        }
+        base += total;
+        __syncthreads();
+    }
+    __threadfence_block();
+    __syncthreads();
+    const int n = min(base, cap);
+    const int n_mv = n_q*n;
+    for (int i0 = 0; i0 < n_mv; i0 += 8*(int) blockDim.x) {
+        int c[8], r[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int i = i0 + j*(int) blockDim.x + (int) threadIdx.x;
+            r[j] = i < n_mv ? i / n : 0;
+            c[j] = i < n_mv ? idx[i - r[j]*n] : 0;
+        }
+        half mv[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const bool sel = (sb[r[j]*nwords + (c[j] >> 6)] >> (c[j] & 63)) & 1ull;
+            mv[j] = sel ? mask[r[j]*m_s1 + c[j]] : __float2half(-INFINITY);
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int i = i0 + j*(int) blockDim.x + (int) threadIdx.x;
+            if (i < n_mv) {
+                mval[(int64_t) r[j]*cap + (i - r[j]*n)] = mv[j];
+            }
+        }
+    }
+    if (threadIdx.x == 0) {
+        count[0] = base;
+        count[1] = 0;
+    }
+}
+
 bool ggml_cuda_spg_list_from_topk(ggml_backend_cuda_context & ctx, const ggml_tensor * fa, const int32_t * tk, int width,
-                                  const ggml_tensor * mask) {
+                                  const ggml_tensor * mask, int64_t tk_s1) {
     static const bool enabled = [] { const char * e = getenv("GGML_CUDA_SPG_LIST"); return !e || atoi(e) != 0; }();
     if (!enabled || !ggml_cuda_flash_attn_ext_supported(ctx.device, fa) || !ggml_cuda_flash_attn_sparse_gcn_supported(fa)) {
         return false;
@@ -276,17 +382,27 @@ bool ggml_cuda_spg_list_from_topk(ggml_backend_cuda_context & ctx, const ggml_te
     const ggml_tensor * K = fa->src[1];
     const int n_kv = (int) K->ne[1];
     const int cap  = (int) std::min<int64_t>((int64_t) ggml_get_op_params_i32(fa, 4)*Q->ne[1], n_kv);
-    const size_t lds = (size_t) ((n_kv + 63)/64)*sizeof(unsigned long long);
-    if (Q->ne[1] != 1 || Q->ne[3] != 1 || width > cap || mask->type != GGML_TYPE_F16 || mask->ne[0] < n_kv || lds > 48*1024) {
+    const int n_q  = (int) Q->ne[1];
+    const size_t lds = (size_t) n_q*((n_kv + 63)/64)*sizeof(unsigned long long);
+    // MTP verify rows: opt-in (GGML_CUDA_SPG_LIST_NQ=1): the single-block list kernel takes ~40 us at 67K cells for 3 rows,
+    // as long as the masked rows + spg_compact it replaces (it is latency bound on one CU)
+    static const bool nq_on = [] { const char * e = getenv("GGML_CUDA_SPG_LIST_NQ"); return e && atoi(e) != 0; }();
+    if (n_q < 1 || n_q > 8 || (n_q > 1 && !nq_on) || Q->ne[3] != 1 || width > cap || mask->type != GGML_TYPE_F16 ||
+            mask->ne[0] < n_kv || mask->ne[1] < n_q || lds > (n_q == 1 ? 48 : 64)*1024) {
         return false;
     }
     auto & L = ctx.spg_list;
     L.fa   = fa;
     L.idx  = std::make_unique<ggml_cuda_pool_alloc<int32_t>>(ctx.pool(), (size_t) cap);
     L.cnt  = std::make_unique<ggml_cuda_pool_alloc<int32_t>>(ctx.pool(), 2);
-    L.mval = std::make_unique<ggml_cuda_pool_alloc<half>>(ctx.pool(), (size_t) cap);
-    spg_list_topk<<<1, 1024, lds, ctx.stream()>>>(tk, (const half *) mask->data, L.idx->get(), L.mval->get(), L.cnt->get(),
-        n_kv, width);
+    L.mval = std::make_unique<ggml_cuda_pool_alloc<half>>(ctx.pool(), (size_t) n_q*cap);
+    if (n_q == 1) {
+        spg_list_topk<<<1, 1024, lds, ctx.stream()>>>(tk, (const half *) mask->data, L.idx->get(), L.mval->get(), L.cnt->get(),
+            n_kv, width);
+    } else {
+        spg_list_topk_nq<<<1, 1024, lds, ctx.stream()>>>(tk, (const half *) mask->data, L.idx->get(), L.mval->get(),
+            L.cnt->get(), n_kv, width, n_q, tk_s1, mask->nb[1]/sizeof(half), cap);
+    }
     CUDA_CHECK(cudaGetLastError());
     return true;
 }

@@ -2174,9 +2174,9 @@ int ggml_cuda_hc_qsa_mask(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
     const ggml_tensor * tk = c.tk, * mask = c.mask, * ad = c.ad;
     const int64_t n_kv = mask->ne[0], T = mask->ne[1];
     const int width = c.width;
-    // decode: when the masked row only feeds a sparse decode attention, that attention takes its row list straight from
-    // the top-k and the row is never built (GGML_CUDA_SPG_LIST=0: off)
-    if (T == 1 && tk->ne[1] == 1) {
+    // decode and MTP verify (up to 8 rows): when the masked rows only feed a sparse attention, that attention takes its
+    // row list straight from the top-k and the rows are never built (GGML_CUDA_SPG_LIST=0: off)
+    if (T <= 8 && tk->ne[1] == T) {
         const int i_ad = c.idx[3];
         for (int j = i_ad + 1; j < std::min(cgraph->n_nodes, i_ad + 32); ++j) {
             const ggml_tensor * fa = cgraph->nodes[j];
@@ -2184,7 +2184,8 @@ int ggml_cuda_hc_qsa_mask(ggml_backend_cuda_context & ctx, const ggml_cgraph * c
                 continue;
             }
             if (fa->src[3] == ad && ggml_node_get_use_count(cgraph, i_ad) == 1 && !(ad->flags & GGML_TENSOR_FLAG_OUTPUT) &&
-                    ggml_cuda_spg_list_from_topk(ctx, fa, (const int32_t *) tk->data, width, mask)) {
+                    fa->src[0]->ne[1] == T &&
+                    ggml_cuda_spg_list_from_topk(ctx, fa, (const int32_t *) tk->data, width, mask, tk->nb[1]/sizeof(int32_t))) {
                 return c.idx[3] - i;
             }
             break;

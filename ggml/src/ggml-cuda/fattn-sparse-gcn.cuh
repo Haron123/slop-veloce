@@ -10,7 +10,7 @@ void ggml_cuda_flash_attn_sparse_gcn(ggml_backend_cuda_context & ctx, ggml_tenso
 // decode (one query row): build fa's row list from the indexer top-k (width cells, -1 = none) and the attention mask
 // (one row of n_kv), in place of the masked row the sparse attention would compact; false if fa will not take this path
 bool ggml_cuda_spg_list_from_topk(ggml_backend_cuda_context & ctx, const ggml_tensor * fa, const int32_t * tk, int width,
-                                  const ggml_tensor * mask);
+                                  const ggml_tensor * mask, int64_t tk_s1);
 
 // Prefill (many query rows) variant: the rows are cut into tiles of a few consecutive queries; each tile gathers the
 // union of its rows' visible columns and the tile kernel runs on the tiles as sequences. See fattn-sparse-gcn.cu.
