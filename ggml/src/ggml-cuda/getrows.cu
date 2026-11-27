@@ -642,7 +642,69 @@ void ggml_cuda_idx_score_expand(ggml_backend_cuda_context & ctx, const ggml_tens
 // over the cached keys: the f32 copy of every block's key (n_blocks x 512 B) is never written or read back. 16 lanes per
 // row, 8 halves each (one 16-byte load), the N query columns in registers. The dot products are summed in another order
 // than MUL_MAT's, so the scores differ at the rounding level.
+// reduce-scatter of N column sums over the 16 lanes of a row group: at each butterfly level a lane keeps half of its
+// columns and adds the partner's matching half (the partner sends the half it drops). Every kept value is own +
+// partner of the same operands as in warp_reduce_sum<16> (x += shfl_xor(x, o) for o = 8, 4, 2, 1), so the sums are
+// the same bits. Returns this lane's column in col; store is false for lanes holding a duplicate.
 template <int N>
+static __device__ __forceinline__ float qsa_rs16(const float (&acc)[N], const int l, int & col, bool & store) {
+    static_assert(N == 4 || N == 8 || N == 12 || N == 16, "qsa_rs16: N");
+    const bool b8 = l & 8, b4 = l & 4, b2 = l & 2, b1 = l & 1;
+    constexpr int M1 = N/2;
+    float s1[M1];
+#pragma unroll
+    for (int j = 0; j < M1; ++j) {
+        const float recv = __shfl_xor(b8 ? acc[j] : acc[M1 + j], 8, 16);
+        s1[j] = (b8 ? acc[M1 + j] : acc[j]) + recv;
+    }
+    constexpr int M2 = M1/2;
+    float s2[M2];
+#pragma unroll
+    for (int j = 0; j < M2; ++j) {
+        const float recv = __shfl_xor(b4 ? s1[j] : s1[M2 + j], 4, 16);
+        s2[j] = (b4 ? s1[M2 + j] : s1[j]) + recv;
+    }
+    const int c0 = (b8 ? M1 : 0) + (b4 ? M2 : 0);
+    if constexpr (M2 == 1) { // N = 4: one column left, both levels keep it
+        float v = s2[0];
+        v += __shfl_xor(v, 2, 16);
+        v += __shfl_xor(v, 1, 16);
+        col = c0;
+        store = !b2 && !b1;
+        return v;
+    } else if constexpr (M2 == 2) { // N = 8
+        const float recv = __shfl_xor(b2 ? s2[0] : s2[1], 2, 16);
+        float v = (b2 ? s2[1] : s2[0]) + recv;
+        v += __shfl_xor(v, 1, 16);
+        col = c0 + (b2 ? 1 : 0);
+        store = !b1;
+        return v;
+    } else if constexpr (M2 == 3) { // N = 12: lanes with b2 keep column 2, the others columns 0 and 1
+        const float ra = __shfl_xor(b2 ? s2[0] : s2[2], 2, 16);
+        const float rb = __shfl_xor(s2[1], 2, 16);
+        const float t0 = s2[0] + ra, t1 = s2[1] + rb, t2 = s2[2] + ra;
+        const float mine = b2 ? t2 : (b1 ? t1 : t0);
+        const float rc = __shfl_xor(b2 ? t2 : (b1 ? t0 : t1), 1, 16);
+        col = c0 + (b2 ? 2 : (b1 ? 1 : 0));
+        store = !(b2 && b1);
+        return mine + rc;
+    } else { // N = 16
+        float s3[2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const float recv = __shfl_xor(b2 ? s2[j] : s2[2 + j], 2, 16);
+            s3[j] = (b2 ? s2[2 + j] : s2[j]) + recv;
+        }
+        const float recv = __shfl_xor(b1 ? s3[0] : s3[1], 1, 16);
+        col = c0 + (b2 ? 2 : 0) + (b1 ? 1 : 0);
+        store = true;
+        return (b1 ? s3[1] : s3[0]) + recv;
+    }
+}
+
+// RS: the column sums by qsa_rs16 (4/8/12/16 columns; 12 instead of 48 shuffles at the 3-token verify), else by
+// warp_reduce_sum<16> per column; the same values either way
+template <int N, bool RS>
 static __global__ void __launch_bounds__(256) qsa_gather_score(const char * __restrict__ k, const int32_t * __restrict__ ids,
         const float * __restrict__ q, float * __restrict__ dst, const int n_rows, const int64_t k_nb1, const int64_t q_s1,
         const int64_t d_s1) {
@@ -680,16 +742,34 @@ static __global__ void __launch_bounds__(256) qsa_gather_score(const char * __re
                 kf[2*i + 1] = f.y;
             }
             const int r = u == 0 ? r0 : r1;
+            if constexpr (RS) {
+                float acc[N];
 #pragma unroll
-            for (int n = 0; n < N; ++n) {
-                float acc = 0.0f;
+                for (int n = 0; n < N; ++n) {
+                    acc[n] = 0.0f;
 #pragma unroll
-                for (int i = 0; i < 8; ++i) {
-                    acc += qr[n][i]*kf[i];
+                    for (int i = 0; i < 8; ++i) {
+                        acc[n] += qr[n][i]*kf[i];
+                    }
                 }
-                acc = warp_reduce_sum<16>(acc);
-                if (l == 0 && (u == 0 || ok1)) {
-                    dst[r + n*d_s1] = acc;
+                int col;
+                bool st;
+                const float v = qsa_rs16<N>(acc, l, col, st);
+                if (st && (u == 0 || ok1)) {
+                    dst[r + col*d_s1] = v;
+                }
+            } else {
+#pragma unroll
+                for (int n = 0; n < N; ++n) {
+                    float acc = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        acc += qr[n][i]*kf[i];
+                    }
+                    acc = warp_reduce_sum<16>(acc);
+                    if (l == 0 && (u == 0 || ok1)) {
+                        dst[r + n*d_s1] = acc;
+                    }
                 }
             }
         }
@@ -757,20 +837,22 @@ void ggml_cuda_qsa_gather_score(ggml_backend_cuda_context & ctx, const ggml_tens
     // ~4 rows per 16-lane group (2 rows in flight per step): 64K-cell context, 16384 rows: 18 us (16 rows: 26 us, 1: 24 us)
     const int nblk = (int) std::min<int64_t>(4096, std::max<int64_t>(1, ((int64_t) n_rows + 63)/64));
     const int64_t q_s1 = q->nb[1]/sizeof(float), d_s1 = mm->nb[1]/sizeof(float);
-#define QSA_GS(N_) qsa_gather_score<N_><<<nblk, 256, 0, ctx.stream()>>>((const char *) k->data, (const int32_t *) ids->data, \
+    // GGML_CUDA_QSA_SCORE_RS=0: one full 16-lane reduction per column (same values, 4/8/12/16 columns ~1.2-2.1x slower)
+    static const bool rs = [] { const char * e = getenv("GGML_CUDA_QSA_SCORE_RS"); return !e || atoi(e) != 0; }();
+#define QSA_GS(N_, RS_) qsa_gather_score<N_, RS_><<<nblk, 256, 0, ctx.stream()>>>((const char *) k->data, (const int32_t *) ids->data, \
         (const float *) q->data, (float *) mm->data, n_rows, (int64_t) k->nb[1], q_s1, d_s1)
     switch (q->ne[1]) {
-        case 1: QSA_GS(1); break;
-        case 2: QSA_GS(2); break;
-        case 3: QSA_GS(3); break;
-        case 4: QSA_GS(4); break;
-        case 5: QSA_GS(5); break;
-        case 6: QSA_GS(6); break;
-        case 7: QSA_GS(7); break;
-        case 8: QSA_GS(8); break;
+        case 1: QSA_GS(1, false); break;
+        case 2: QSA_GS(2, false); break;
+        case 3: QSA_GS(3, false); break;
+        case 4: if (rs) { QSA_GS(4, true); } else { QSA_GS(4, false); } break;
+        case 5: QSA_GS(5, false); break;
+        case 6: QSA_GS(6, false); break;
+        case 7: QSA_GS(7, false); break;
+        case 8: if (rs) { QSA_GS(8, true); } else { QSA_GS(8, false); } break;
         // the MTP verify: 4 indexer heads x 3 (4) tokens; each column is summed exactly as with fewer columns
-        case 12: QSA_GS(12); break;
-        case 16: QSA_GS(16); break;
+        case 12: if (rs) { QSA_GS(12, true); } else { QSA_GS(12, false); } break;
+        case 16: if (rs) { QSA_GS(16, true); } else { QSA_GS(16, false); } break;
         default: GGML_ABORT("qsa_gather_score: %d columns", (int) q->ne[1]);
     }
 #undef QSA_GS
