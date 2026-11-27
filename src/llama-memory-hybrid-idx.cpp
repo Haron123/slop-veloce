@@ -828,7 +828,8 @@ void llama_memory_hybrid_idx::set_input_qsa(
         GGML_ASSERT(n_bid <= n_blocks);
 
         // the block list: the kept one on the incremental path (fast_scratch: read in place, not copied)
-        const int32_t * bidx = inc && fast_scratch ? st.bid_idx.data() : bid_idx.data();
+        const int32_t * bidx  = inc && fast_scratch ? st.bid_idx.data()  : bid_idx.data();
+        const int32_t * bcell = inc && fast_scratch ? st.bid_cell.data() : bid_cell.data();
 
         if (fast_scratch) {
             // the incremental path writes all r members of blocks [0, n_bid) (the only rows read) and their last member;
@@ -1095,13 +1096,13 @@ void llama_memory_hybrid_idx::set_input_qsa(
                 float * cur_blk_bias = dst_bias + i*n_blocks;
 
                 for (int64_t b = 0; b < n_blocks; ++b) {
-                    if (b >= n_bid || !cells.seq_has((uint32_t) bid_cell[b], seq_id)) {
+                    if (b >= n_bid || !cells.seq_has((uint32_t) bcell[b], seq_id)) {
                         cur_blk_bias[b] = -INFINITY;
                         continue;
                     }
 
                     // finite, so it can never meet a -inf and produce a nan
-                    cur_blk_bias[b] = bid_idx[b] >= tail_start ? 1e9f : 0.0f;
+                    cur_blk_bias[b] = bidx[b] >= tail_start ? 1e9f : 0.0f;
                 }
 
                 // the spare block holds the unpooled cells, which are the incomplete tail, so
