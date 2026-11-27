@@ -446,19 +446,22 @@ void llama_memory_hybrid_idx::set_input_qsa(
     std::vector<int32_t>  grp_slot0;
     std::vector<uint64_t> grp_slots;
     std::vector<int32_t>  grp_bid;
-    std::vector<int32_t>  bid_idx;
-    std::vector<int32_t>  bid_cell;
-    std::vector<int32_t>  bid_slot0;
+    // per-call scratch kept across calls (capacity only: every use below writes before it reads); the incremental path
+    // also skips the fills its writes cover (LLAMA_QSA_FAST_SCRATCH=0: the per-call vectors and fills as before)
+    static const bool fast_scratch = [] { const char * e = getenv("LLAMA_QSA_FAST_SCRATCH"); return !e || atoi(e) != 0; }();
+    thread_local std::vector<int32_t>  bid_idx;
+    thread_local std::vector<int32_t>  bid_cell;
+    thread_local std::vector<int32_t>  bid_slot0;
 
     std::vector<int32_t> order;
     std::vector<int32_t> rank;
 
     // pooled-key cache only: the members of each block, its last member, whether this ubatch
     // writes one of its positions, and the mrope rows its pooled key is roped at
-    std::vector<int32_t>   blk_cells_buf;
-    std::vector<int32_t>   bid_last;
-    std::vector<uint8_t>   bid_touched;
-    std::vector<int32_t>   bid_sec_pos;
+    thread_local std::vector<int32_t>   blk_cells_buf;
+    thread_local std::vector<int32_t>   bid_last;
+    thread_local std::vector<uint8_t>   bid_touched;
+    thread_local std::vector<int32_t>   bid_sec_pos;
     std::vector<llama_pos> pos_set;
 
     if (kcache) {
@@ -481,11 +484,15 @@ void llama_memory_hybrid_idx::set_input_qsa(
         // no per-ubatch pool chain in kpool mode, so the members land in a scratch buffer
         int32_t * cur_blk_cells = dst_blk_cells ? dst_blk_cells + s*(r*n_blocks) : blk_cells_buf.data();
 
-        std::fill(cur_blk_cells, cur_blk_cells + r*n_blocks, 0);
+        if (!fast_scratch) {
+            std::fill(cur_blk_cells, cur_blk_cells + r*n_blocks, 0);
+        }
 
         if (kcache) {
-            std::fill(bid_last.begin(),    bid_last.end(),    -1);
-            std::fill(bid_touched.begin(), bid_touched.end(),  0);
+            if (!fast_scratch) {
+                std::fill(bid_last.begin(),    bid_last.end(),    -1);
+                std::fill(bid_touched.begin(), bid_touched.end(),  0);
+            }
 
             // a block is touched when this ubatch writes one of its positions. the set is over the
             // stream's own tokens, so the cost is O(tokens), not O(n_kv)
@@ -782,8 +789,10 @@ void llama_memory_hybrid_idx::set_input_qsa(
         if (inc) {
             n_bid = (int32_t) st.bid_idx.size();
 
-            bid_idx  = st.bid_idx;
-            bid_cell = st.bid_cell;
+            if (!fast_scratch) {
+                bid_idx  = st.bid_idx;
+                bid_cell = st.bid_cell;
+            }
         } else if (flat) {
             flat_bid.resize(n_blocks);
 
@@ -818,8 +827,25 @@ void llama_memory_hybrid_idx::set_input_qsa(
 
         GGML_ASSERT(n_bid <= n_blocks);
 
+        // the block list: the kept one on the incremental path (fast_scratch: read in place, not copied)
+        const int32_t * bidx = inc && fast_scratch ? st.bid_idx.data() : bid_idx.data();
+
+        if (fast_scratch) {
+            // the incremental path writes all r members of blocks [0, n_bid) (the only rows read) and their last member;
+            // the scans below write single slots, so they get the cleared table as before
+            if (!inc || dst_blk_cells) {
+                std::fill(cur_blk_cells, cur_blk_cells + r*n_blocks, 0);
+            }
+            if (kcache) {
+                if (!inc) {
+                    std::fill(bid_last.begin(), bid_last.begin() + n_blocks, -1);
+                }
+                std::fill(bid_touched.begin(), bid_touched.begin() + n_blocks, 0);
+            }
+        }
+
         for (int32_t b = 0; b < n_bid; ++b) {
-            int32_t sec_pos[4] = { bid_idx[b], bid_idx[b], bid_idx[b], bid_idx[b] };
+            int32_t sec_pos[4] = { bidx[b], bidx[b], bidx[b], bidx[b] };
 
             if (ranked) {
                 const int32_t   c = bid_slot0[b];
@@ -860,7 +886,7 @@ void llama_memory_hybrid_idx::set_input_qsa(
             const int32_t * memb = st.members.data();
 
             for (int32_t b = 0; b < n_bid; ++b) {
-                const int32_t * mb = memb + (int64_t) bid_idx[b]; // members of position block bid_idx[b]/r, r per block
+                const int32_t * mb = memb + (int64_t) bidx[b]; // members of position block bidx[b]/r, r per block
                 std::copy(mb, mb + r, cur_blk_cells + (int64_t) b*r);
 
                 if (kcache) {
@@ -940,7 +966,7 @@ void llama_memory_hybrid_idx::set_input_qsa(
             int32_t nb = 0;
             for (int64_t pb = 0; pb < n_blocks; ++pb) {
                 if (sl[pb] == slots_full) {
-                    GGML_ASSERT(nb < n_bid && bid_idx[nb] == pb*r && bid_cell[nb] == fi[pb] && "qsa inc: block list");
+                    GGML_ASSERT(nb < n_bid && bidx[nb] == pb*r && (fast_scratch ? st.bid_cell[nb] : bid_cell[nb]) == fi[pb] && "qsa inc: block list");
                     bi[pb] = nb++;
                 }
             }
