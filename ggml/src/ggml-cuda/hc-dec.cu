@@ -598,7 +598,8 @@ static __global__ void bf16mv_multi_dec(const bf16mv_multi_args args, const floa
 #endif
 template <int NT>
 __launch_bounds__(256)
-static __global__ void bf16mv_nt_dec(const bf16mv_multi_args args, const float * __restrict__ x, const int K, const int64_t xs) {
+static __global__ void bf16mv_nt_dec(const bf16mv_multi_args args, const float * __restrict__ x, const int K, const int64_t xs,
+        const int rs) {
     constexpr int R = BF16NT_R;
     const int n_rows = args.row0[args.n];
     const int tid  = threadIdx.x;
@@ -650,6 +651,21 @@ static __global__ void bf16mv_nt_dec(const bf16mv_multi_args args, const float *
         }
     }
     __shared__ float red[4][R*NT];
+    if (R*NT >= 2 && R*NT <= 16 && rs) {
+        // one reduce-scatter of the R x NT sums per wave (2 rows x 3 tokens: 9 instead of 36 shuffles); every holder of a
+        // column writes the same value: the same bits as the butterflies below (GGML_CUDA_BF16NT_RS)
+        float v[R*NT];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                v[r*NT + t] = acc[r][t];
+            }
+        }
+        int col = 0;
+        const float sv = warp_reduce_scatter_sum64<R*NT, 32>(v, lane, col);
+        red[wave][col] = sv;
+    } else {
 #pragma unroll
     for (int r = 0; r < R; ++r) {
 #pragma unroll
@@ -663,6 +679,7 @@ static __global__ void bf16mv_nt_dec(const bf16mv_multi_args args, const float *
                 red[wave][r*NT + t] = v;
             }
         }
+    }
     }
     __syncthreads();
     if (tid < R*NT) {
@@ -719,14 +736,16 @@ bool ggml_cuda_bf16mv_multi(ggml_backend_cuda_context & ctx, const ggml_tensor *
         const int64_t xs = x->nb[1]/sizeof(float);
         const dim3 grid((n_rows + BF16NT_R - 1)/BF16NT_R);
         // 5..8 tokens: several slots' MTP verifies in one batch (-np 2: 6 tokens fell back to MMVF's bf16 path, ~42 us)
+        // GGML_CUDA_BF16NT_RS (default 1): reduce-scatter epilogue
+        static const int bf16nt_rs = hc_dec_env("GGML_CUDA_BF16NT_RS", 1);
         switch (nt) {
-            case 2:  bf16mv_nt_dec<2><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs); break;
-            case 3:  bf16mv_nt_dec<3><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs); break;
-            case 4:  bf16mv_nt_dec<4><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs); break;
-            case 5:  bf16mv_nt_dec<5><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs); break;
-            case 6:  bf16mv_nt_dec<6><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs); break;
-            case 7:  bf16mv_nt_dec<7><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs); break;
-            default: bf16mv_nt_dec<8><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs); break;
+            case 2:  bf16mv_nt_dec<2><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs, bf16nt_rs); break;
+            case 3:  bf16mv_nt_dec<3><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs, bf16nt_rs); break;
+            case 4:  bf16mv_nt_dec<4><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs, bf16nt_rs); break;
+            case 5:  bf16mv_nt_dec<5><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs, bf16nt_rs); break;
+            case 6:  bf16mv_nt_dec<6><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs, bf16nt_rs); break;
+            case 7:  bf16mv_nt_dec<7><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs, bf16nt_rs); break;
+            default: bf16mv_nt_dec<8><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs, bf16nt_rs); break;
         }
     }
     CUDA_CHECK(cudaGetLastError());
