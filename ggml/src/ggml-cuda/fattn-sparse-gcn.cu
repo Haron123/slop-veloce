@@ -92,6 +92,76 @@ static __global__ void __launch_bounds__(256) spg_compact(
     }
 }
 
+// spg_compact in two multi-block passes (GGML_CUDA_SPG_COMPACT2, default on): the single last block expanding every
+// bitmap word was most of spg_compact's time at long context (33 us at 67K cells). Pass A, grid (n_blk, n_seq): the
+// ballot words of the block's 256 columns and their count. Pass B, the same grid: the block's list offset (the counts of
+// the blocks before it) and one bit per lane of its 4 words. The same list in the same (column) order and count.
+static __global__ void __launch_bounds__(256) spg_compact2a(
+        const half * __restrict__ mask, unsigned long long * __restrict__ bits, int32_t * __restrict__ bcnt, const int n_kv,
+        const int n_q, const int64_t s_mask_row, const int64_t s_mask_seq) {
+    const int seq  = blockIdx.y;
+    const int lane = threadIdx.x % 64;
+    const int wave = threadIdx.x / 64;
+    const int i    = blockIdx.x*256 + threadIdx.x;
+    bool sel = false;
+    for (int q = 0; q < n_q && i < n_kv && !sel; ++q) {
+        sel = __half2float(mask[seq*s_mask_seq + q*s_mask_row + i]) > -INFINITY;
+    }
+    const uint64_t b = __ballot(sel);
+    __shared__ int s_c[4];
+    if (lane == 0) {
+        bits[((int64_t) seq*gridDim.x + blockIdx.x)*4 + wave] = b;
+        s_c[wave] = __popcll(b);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        bcnt[seq*gridDim.x + blockIdx.x] = (s_c[0] + s_c[1]) + (s_c[2] + s_c[3]);
+    }
+}
+
+static __global__ void __launch_bounds__(256) spg_compact2b(
+        const unsigned long long * __restrict__ bits, const int32_t * __restrict__ bcnt, int32_t * __restrict__ idx,
+        int32_t * __restrict__ count, const int cap) {
+    const int seq  = blockIdx.y;
+    const int nblk = gridDim.x;
+    const int lane = threadIdx.x % 64;
+    const int wave = threadIdx.x / 64;
+    // every load first: the block counts (strided over the threads) and the block's 4 words
+    int pre = 0, tot = 0;
+    for (int b = threadIdx.x; b < nblk; b += 256) {
+        const int c = bcnt[seq*nblk + b];
+        pre += b < (int) blockIdx.x ? c : 0;
+        tot += c;
+    }
+    const uint64_t w = bits[((int64_t) seq*nblk + blockIdx.x)*4 + wave];
+#pragma unroll
+    for (int off = 32; off > 0; off >>= 1) {
+        pre += __shfl_xor(pre, off, 64);
+        tot += __shfl_xor(tot, off, 64);
+    }
+    __shared__ int s_pre[4], s_tot[4], s_wc[4];
+    if (lane == 0) {
+        s_pre[wave] = pre;
+        s_tot[wave] = tot;
+        s_wc[wave]  = __popcll(w);
+    }
+    __syncthreads();
+    int pos = (s_pre[0] + s_pre[1]) + (s_pre[2] + s_pre[3]);
+    for (int k = 0; k < wave; ++k) {
+        pos += s_wc[k];
+    }
+    if ((w >> lane) & 1ull) {
+        const uint64_t below = lane == 63 ? ~0ull >> 1 : ((1ull << lane) - 1);
+        const int p = pos + __popcll(w & below);
+        if (p < cap) {
+            idx[(int64_t) seq*cap + p] = (blockIdx.x*4 + wave)*64 + lane;
+        }
+    }
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        count[seq] = (s_tot[0] + s_tot[1]) + (s_tot[2] + s_tot[3]);
+    }
+}
+
 // grid (n_pad, n_seq), 64 threads: row p of the gathered K, V (all KV heads of the cell) and mask
 static __global__ void __launch_bounds__(64) spg_gather(
         const char * __restrict__ K, const char * __restrict__ V, const half * __restrict__ mask,
@@ -762,7 +832,14 @@ void ggml_cuda_flash_attn_sparse_gcn(ggml_backend_cuda_context & ctx, ggml_tenso
     static const bool use_kvmax = [] { const char * e = getenv("GGML_CUDA_FA_SPARSE_KVMAX"); return !e || atoi(e) != 0; }();
     int * kv_max = use_kvmax && n_seq == 1 ? kvm.get() : nullptr; // entries are [query tile] of sequence 0
 
-    if (!pre) {
+    static const bool compact2 = [] { const char * e = getenv("GGML_CUDA_SPG_COMPACT2"); return !e || atoi(e) != 0; }();
+    ggml_cuda_pool_alloc<int32_t> bcnt(ctx.pool());
+    if (!pre && compact2) {
+        bcnt.alloc((size_t) n_seq*n_blk);
+        spg_compact2a<<<dim3(n_blk, n_seq), 256, 0, stream>>>((const half *) mask->data, bits.get(), bcnt.get(), n_kv, n_q,
+            s_mask_row, s_mask_seq);
+        spg_compact2b<<<dim3(n_blk, n_seq), 256, 0, stream>>>(bits.get(), bcnt.get(), idx_p, cnt_p, cap);
+    } else if (!pre) {
         CUDA_CHECK(cudaMemsetAsync(cnt_p, 0, 2*n_seq*sizeof(int32_t), stream));
         spg_compact<<<dim3(n_blk, n_seq), 256, 0, stream>>>((const half *) mask->data, idx_p, cnt_p, bits.get(), n_kv, cap,
             n_q, s_mask_row, s_mask_seq);
