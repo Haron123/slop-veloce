@@ -510,10 +510,12 @@ void llama_memory_hybrid_idx::set_input_qsa(
         bid_slot0.clear();
 
         int n_seq_present = 0;
+        int seq_present   = -1;
 
         for (int sq = 0; sq < LLAMA_MAX_SEQ && n_seq_present < 2; ++sq) {
             if (cells.seq_pos_min(sq) >= 0) {
                 n_seq_present++;
+                seq_present = sq;
             }
         }
 
@@ -1094,6 +1096,22 @@ void llama_memory_hybrid_idx::set_input_qsa(
                 // a block sits wholly inside or outside the tail, so one value covers it
                 // the caller adds the attention mask, which drops empty, foreign and future cells
                 float * cur_blk_bias = dst_bias + i*n_blocks;
+
+                // one sequence in the cache and it is this token's: every listed block's first cell belongs to it, and the
+                // block list is in position order (bidx[b] = its first position), so the row is three runs: 0 up to the
+                // first block at or past the tail, 1e9 to n_bid, -inf after (the same values; LLAMA_QSA_BIAS_FILL=0: off)
+                static const bool bias_fill = [] { const char * e = getenv("LLAMA_QSA_BIAS_FILL"); return !e || atoi(e) != 0; }();
+                if (bias_fill && flat && n_seq_present == 1 && seq_present == seq_id) {
+                    const int32_t * bt = std::lower_bound(bidx, bidx + n_bid, (int32_t) std::min<int64_t>(tail_start, INT32_MAX));
+                    const int64_t   b_tail = bt - bidx;
+                    std::fill(cur_blk_bias,          cur_blk_bias + b_tail,   0.0f);
+                    std::fill(cur_blk_bias + b_tail, cur_blk_bias + n_bid,    1e9f);
+                    std::fill(cur_blk_bias + n_bid,  cur_blk_bias + n_blocks, -INFINITY);
+                    if (have_dead) {
+                        cur_blk_bias[dead_bid] = 1e9f;
+                    }
+                    continue;
+                }
 
                 for (int64_t b = 0; b < n_blocks; ++b) {
                     if (b >= n_bid || !cells.seq_has((uint32_t) bcell[b], seq_id)) {
