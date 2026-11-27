@@ -4,6 +4,33 @@
 #include "mmvf.cuh"
 #include "convert.cuh"
 
+// reduce-scatter of M column sums over the 64 lanes of a wave: at each butterfly level (32 .. 1) a lane keeps half of
+// its columns (the lower half when its level bit is 0; an odd count keeps the middle one on both sides) and adds the
+// partner's matching value, which the partner sends because it drops that column. Every kept value is own + partner of
+// the same operands as warp_reduce_sum<64> per column, so the result is the same bits; col is this lane's column.
+template <int M, int O>
+static __device__ __forceinline__ float mmvf_rs64(const float (&v)[M], const int lane, int & col) {
+    if constexpr (O == 0) {
+        static_assert(M == 1, "mmvf_rs64: more columns than lanes");
+        return v[0];
+    } else if constexpr (M == 1) {
+        const float a[1] = { v[0] + __shfl_xor(v[0], O, 64) };
+        return mmvf_rs64<1, O/2>(a, lane, col);
+    } else {
+        constexpr int H = (M + 1)/2; // columns kept
+        constexpr int S = M/2;       // first column of the upper half
+        const bool b = lane & O;
+        float n[H];
+#pragma unroll
+        for (int j = 0; j < H; ++j) {
+            const float recv = __shfl_xor(b ? v[j] : v[S + j], O, 64);
+            n[j] = (b ? v[S + j] : v[j]) + recv;
+        }
+        col += b ? S : 0;
+        return mmvf_rs64<H, O/2>(n, lane, col);
+    }
+}
+
 template <typename T, typename type_acc, int ncols_dst, int block_size, bool has_fusion = false, bool is_multi_token_id = false>
 static __global__ void mul_mat_vec_f(
         const T * x_ptr, const float * y_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
@@ -243,7 +270,7 @@ static __global__ void mul_mat_vec_f(
                 gate_x2 = (const int *) gate_x;
             }
         }
-        if (mmvf_pipe != 0 && ncols_dst <= 2 && ncols2 >= 4*block_size) {
+        if ((mmvf_pipe & 1) && ncols_dst <= 2 && ncols2 >= 4*block_size) {
             // GCN latency fix: the sequential loop below issues one 4 B weight load per FMA pair and
             // leaves the memory pipeline mostly idle (the hyper-connection matvecs stream at ~150 GB/s
             // on gfx906). This loop processes 4 strided columns per step so all 8 loads of the group
@@ -395,6 +422,33 @@ static __global__ void mul_mat_vec_f(
     }
 
     ggml_cuda_pdl_lc();
+    // 2..8 columns (MTP verify): the column sums by one reduce-scatter per wave and the waves' totals in the order of the
+    // zero-padded second warp_reduce_sum below (each x + 0 is that sum's adds of the padding lanes): the same bits with
+    // 7 instead of 18 shuffles and one barrier instead of two per column at 3 columns (mmvf_pipe bit 2, GGML_CUDA_MMVF_RS)
+    if constexpr (!has_fusion && warp_size == 64 && ncols_dst >= 2 && ncols_dst <= 8 && block_size % 64 == 0 &&
+                  block_size <= 256 && block_size != 192) {
+        if (mmvf_pipe & 2) {
+            constexpr int NW = block_size/64;
+            __shared__ float rs_buf[ncols_dst][NW];
+            int col = 0;
+            const float v = mmvf_rs64<ncols_dst, 32>(sumf, tid % 64, col);
+            rs_buf[col][tid/64] = v;
+            __syncthreads();
+            if (tid >= ncols_dst) {
+                return;
+            }
+            float value;
+            if constexpr (NW == 1) {
+                value = rs_buf[tid][0];
+            } else if constexpr (NW == 2) {
+                value = (rs_buf[tid][0] + 0.0f) + (rs_buf[tid][1] + 0.0f);
+            } else {
+                value = ((rs_buf[tid][0] + 0.0f) + (rs_buf[tid][2] + 0.0f)) + ((rs_buf[tid][1] + 0.0f) + (rs_buf[tid][3] + 0.0f));
+            }
+            dst[tid*stride_col_dst + row] = value;
+            return;
+        }
+    }
 #pragma unroll
     for (int j = 0; j < ncols_dst; ++j) {
         sumf[j] = warp_reduce_sum<warp_size>(sumf[j]);
@@ -603,7 +657,12 @@ void launch_mul_mat_vec_f_cuda(
 
     // GGML_CUDA_MMVF_PIPE=0: the sequential col2 loop (the pipelined variant is bit-identical,
     // the switch exists for A/B measurement)
-    static const int mmvf_pipe = [] { const char * e = getenv("GGML_CUDA_MMVF_PIPE"); return e ? atoi(e) : 1; }();
+    // bit 1: the 1..2-column pipeline (GGML_CUDA_MMVF_PIPE), bit 2: reduce-scatter epilogue for 2..8 columns (GGML_CUDA_MMVF_RS)
+    static const int mmvf_pipe = [] {
+        const char * e = getenv("GGML_CUDA_MMVF_PIPE");
+        const char * r = getenv("GGML_CUDA_MMVF_RS");
+        return ((e ? atoi(e) : 1) != 0 ? 1 : 0) | ((r ? atoi(r) : 1) != 0 ? 2 : 0);
+    }();
 
 #if defined(GGML_USE_HIP)
     // tall short-K bf16 matvec (the HC up matrices): 4 rows per CTA, bit-identical per row
