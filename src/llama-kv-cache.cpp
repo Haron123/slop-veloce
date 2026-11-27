@@ -1880,11 +1880,27 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
                             row[j] = (p0 < p1) & (p1 - p0 < win) ? keep : drop;
                         }
                     }
-                    const llama_pos p1_x = ubatch->pos[i + n_tokens*2];
-                    const llama_pos p1_y = ubatch->pos[i + n_tokens];
+                }
+                if (is_2d) {
+                    // the cells at a token's own position, all tokens in one scan: an unsigned range test against the
+                    // ubatch's positions, then the 2D test for each token at that position
+                    uint32_t p_lo = UINT32_MAX, p_hi = 0;
+                    for (uint32_t i = 0; i < n_tokens; ++i) {
+                        p_lo = std::min(p_lo, (uint32_t) ubatch->pos[i]);
+                        p_hi = std::max(p_hi, (uint32_t) ubatch->pos[i]);
+                    }
+                    const uint32_t * __restrict__ P32 = (const uint32_t *) P;
                     for (int64_t j = 0; j < n_kv; ++j) {
-                        if (P32[j] == p1) {
-                            row[j] = cp->ext_get(j).is_2d_gt(p1_x, p1_y) ? drop : keep;
+                        const uint32_t p0 = P32[j];
+                        if (p0 - p_lo > p_hi - p_lo) {
+                            continue;
+                        }
+                        for (uint32_t i = 0; i < n_tokens; ++i) {
+                            if ((uint32_t) ubatch->pos[i] == p0) {
+                                const llama_pos p1_x = ubatch->pos[i + n_tokens*2];
+                                const llama_pos p1_y = ubatch->pos[i + n_tokens];
+                                data[n_kv*i + j] = cp->ext_get(j).is_2d_gt(p1_x, p1_y) ? drop : keep;
+                            }
                         }
                     }
                 }
