@@ -1211,7 +1211,7 @@ static __global__ void gcn_mmvq_lds(
     // loads; software-pipeline the thread's item stream (load item N+1 while item N computes). The slices, the
     // arithmetic and the order are the plain loop's, so the sums stay bit-identical. GGML_CUDA_MMVQ_LDS_PF=0: off.
     if constexpr (type == GGML_TYPE_IQ3_S && ncols_dst == 1) {
-        if (rows_per_cuda_block == 1 && !use_gate && lds_pf) {
+        if (rows_per_cuda_block == 1 && !use_gate && (lds_pf & 1)) {
             struct mmvq_iq3s_raw {
                 int2  qs;    // the thread's two quant words
                 int   sg;    // signs word
@@ -1340,6 +1340,33 @@ static __global__ void gcn_mmvq_lds(
 
     dst += sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
 
+    // 2..4 columns: one reduce-scatter instead of a warp_reduce_sum per (column, row), as mul_mat_vec_q (lds_pf bit 2,
+    // GGML_CUDA_MMVQ_LDS_RS): the same bits
+    if constexpr (!has_fusion && ggml_cuda_get_physical_warp_size() == 64 && ncols_dst >= 2 && ncols_dst*rows_per_cuda_block <= 16) {
+        if (lds_pf & 2) {
+            constexpr int M = ncols_dst*rows_per_cuda_block;
+            float v[M];
+#pragma unroll
+            for (int j = 0; j < ncols_dst; ++j) {
+#pragma unroll
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+#pragma unroll
+                    for (int l = 0; l < nwarps-1; ++l) {
+                        tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
+                    }
+                    v[j*rows_per_cuda_block + i] = tmp[j][i];
+                }
+            }
+            int col = 0;
+            const float r = warp_reduce_scatter_sum64<M, 32>(v, threadIdx.x, col);
+            const int j = col / rows_per_cuda_block, i = col % rows_per_cuda_block;
+            if (rows_per_cuda_block == 1 || uint32_t(row0 + i) < stride_col_dst) {
+                dst[j*stride_col_dst + i] = r;
+            }
+            return;
+        }
+    }
+
     // sum up partial sums and write back result
 #pragma unroll
     for (int j = 0; j < ncols_dst; ++j) {
@@ -1423,7 +1450,12 @@ static void gcn_mmvq_lds_switch_fusion(
 #endif
 
     // GGML_CUDA_MMVQ_LDS_PF=0: the plain per-item loop (the iq3_s nocol/nogate path pipelines the item stream)
-    static const int lds_pf = [] { const char * e = getenv("GGML_CUDA_MMVQ_LDS_PF"); return !e || atoi(e) != 0; }();
+    // GGML_CUDA_MMVQ_LDS_RS (default 1): bit 2, the reduce-scatter epilogue for 2..4 columns
+    static const int lds_pf = [] {
+        const char * e = getenv("GGML_CUDA_MMVQ_LDS_PF");
+        const char * r = getenv("GGML_CUDA_MMVQ_LDS_RS");
+        return ((!e || atoi(e) != 0) ? 1 : 0) | ((!r || atoi(r) != 0) ? 2 : 0);
+    }();
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, (int) smem, stream);
     if (has_fusion) {
         ggml_cuda_kernel_launch(gcn_mmvq_lds<type, true, small_k, halve_iters, NCOLS>, launch_params,
