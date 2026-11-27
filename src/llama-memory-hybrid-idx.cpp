@@ -839,6 +839,7 @@ void llama_memory_hybrid_idx::set_input_qsa(
             if (!inc || dst_blk_cells) {
                 std::fill(cur_blk_cells, cur_blk_cells + r*n_blocks, 0);
             }
+            // (the incremental path writes rows [0, n_bid) or, kcache scratch, reads the kept members in place)
             if (kcache) {
                 if (!inc) {
                     std::fill(bid_last.begin(), bid_last.begin() + n_blocks, -1);
@@ -847,7 +848,9 @@ void llama_memory_hybrid_idx::set_input_qsa(
             }
         }
 
-        for (int32_t b = 0; b < n_bid; ++b) {
+        // lazy (fast_scratch, not ranked, no blk_pos tensor): the kcache reader takes bidx[b] for the touched blocks only
+        const bool lazy_blk = fast_scratch && !ranked && !dst_blk_pos;
+        for (int32_t b = 0; b < (lazy_blk ? 0 : n_bid); ++b) {
             int32_t sec_pos[4] = { bidx[b], bidx[b], bidx[b], bidx[b] };
 
             if (ranked) {
@@ -881,6 +884,8 @@ void llama_memory_hybrid_idx::set_input_qsa(
         const int32_t * fbid     = inc ? st.bid.data() : flat ? flat_bid.data() : nullptr;
         const int32_t * cgrp     = cell_grp.data();
 
+        // incremental + kcache scratch (fast_scratch): the members and last members are read in place below
+        const bool inc_inplace = inc && fast_scratch && kcache && !dst_blk_cells;
         if (inc) {
             for (int64_t j = 0; j < n_kv; ++j) {
                 cur_cell_blk[j] = blk_of_p[j] < 0 ? dead_bid : blk_of_p[j];
@@ -888,7 +893,7 @@ void llama_memory_hybrid_idx::set_input_qsa(
 
             const int32_t * memb = st.members.data();
 
-            for (int32_t b = 0; b < n_bid; ++b) {
+            for (int32_t b = 0; b < (inc_inplace ? 0 : n_bid); ++b) {
                 const int32_t * mb = memb + (int64_t) bidx[b]; // members of position block bidx[b]/r, r per block
                 std::copy(mb, mb + r, cur_blk_cells + (int64_t) b*r);
 
@@ -1018,8 +1023,9 @@ void llama_memory_hybrid_idx::set_input_qsa(
             // check, so clear the whole row: the bias keeps those rows unselectable
             std::fill(cur_pool_reps, cur_pool_reps + n_blocks, 0);
 
+            const int32_t * memb_k = st.members.data();
             for (int32_t b = 0; b < n_bid; ++b) {
-                cur_pool_reps[b] = bid_last[b];
+                cur_pool_reps[b] = inc_inplace ? memb_k[(int64_t) bidx[b] + r - 1] : bid_last[b];
             }
 
             int64_t n_new = 0;
@@ -1033,12 +1039,13 @@ void llama_memory_hybrid_idx::set_input_qsa(
                 // enforces); fail loudly, clamping would serve a stale key
                 GGML_ASSERT(n_new < n_new_max && "qsa k-pool: more pools completed than the fixed bound");
 
-                std::copy(cur_blk_cells + b*r, cur_blk_cells + (b + 1)*r, cur_new_cells + n_new*r);
+                const int32_t * mrow = inc_inplace ? memb_k + (int64_t) bidx[b] : cur_blk_cells + b*r;
+                std::copy(mrow, mrow + r, cur_new_cells + n_new*r);
 
-                cur_new_reps[n_new] = strm*kv_size + bid_last[b];
+                cur_new_reps[n_new] = strm*kv_size + (inc_inplace ? mrow[r - 1] : bid_last[b]);
 
                 for (int64_t sec = 0; sec < 4; ++sec) {
-                    cur_upd_pos[sec*(n_new_max*n_ns) + n_new] = bid_sec_pos[4*b + sec];
+                    cur_upd_pos[sec*(n_new_max*n_ns) + n_new] = lazy_blk ? bidx[b] : bid_sec_pos[4*b + sec];
                 }
 
                 n_new++;
