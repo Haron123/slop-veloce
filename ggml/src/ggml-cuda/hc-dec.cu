@@ -696,6 +696,120 @@ static __global__ void bf16mv_nt_dec(const bf16mv_multi_args args, const float *
     }
 }
 
+// 2..4 tokens, persistent: one block per CU loops over the row pairs and keeps its threads' x values (the same in every
+// block: thread tid always takes x[t][8 tid + 2048 i .. +7]) in registers, instead of 162 blocks each re-reading all
+// of x from L2 (3 x 40 KB per block at 3 tokens). The same per-thread fma order and the same epilogue as bf16mv_nt_dec,
+// so the same bits. 3 tokens 20.3 -> 16.2 us, 2 tokens 16.0 -> 13.5, 4 tokens 22.4 -> 19.2 (GGML_CUDA_BF16NT_XR)
+template <int NT>
+__launch_bounds__(256)
+static __global__ void bf16mv_nt_xr(const bf16mv_multi_args args, const float * __restrict__ x, const int64_t xs, const int rs) {
+    constexpr int R  = BF16NT_R;
+    constexpr int KI = BF16MV_NP; // K = 2048*KI
+    const int n_rows = args.row0[args.n];
+    const int n_grp  = (n_rows + R - 1)/R;
+    const int tid  = threadIdx.x;
+    const int lane = tid % 64, wave = tid / 64;
+    float4 xa[KI][NT], xb[KI][NT];
+#pragma unroll
+    for (int i = 0; i < KI; ++i) {
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            xa[i][t] = *(const float4 *) (x + t*xs + 8*tid + 2048*i);
+            xb[i][t] = *(const float4 *) (x + t*xs + 8*tid + 2048*i + 4);
+        }
+    }
+    __shared__ float red[2][4][R*NT]; // double buffered: one barrier per row pair
+    int buf = 0;
+    for (int grp = blockIdx.x; grp < n_grp; grp += gridDim.x, buf ^= 1) {
+        const char * wr[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int g = min(grp*R + r, n_rows - 1);
+            int s = 0;
+            while (s + 1 < args.n && g >= args.row0[s + 1]) {
+                ++s;
+            }
+            wr[r] = args.w[s] + (g - args.row0[s])*args.nb1[s];
+        }
+        uint4 w[KI][R];
+#pragma unroll
+        for (int i = 0; i < KI; ++i) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                w[i][r] = hc_dec_ld_stream(wr[r] + 2*(8*tid + 2048*i));
+            }
+        }
+        float acc[R][NT];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                acc[r][t] = 0.0f;
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < KI; ++i) {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const uint32_t q[4] = { w[i][r].x, w[i][r].y, w[i][r].z, w[i][r].w };
+#pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    const float xv[8] = { xa[i][t].x, xa[i][t].y, xa[i][t].z, xa[i][t].w, xb[i][t].x, xb[i][t].y, xb[i][t].z, xb[i][t].w };
+                    float a = acc[r][t];
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        a = fmaf(__uint_as_float(q[j] << 16),         xv[2*j + 0], a);
+                        a = fmaf(__uint_as_float(q[j] & 0xFFFF0000u), xv[2*j + 1], a);
+                    }
+                    acc[r][t] = a;
+                }
+            }
+        }
+        if (R*NT >= 2 && R*NT <= 16 && rs) {
+            float v[R*NT];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+#pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    v[r*NT + t] = acc[r][t];
+                }
+            }
+            int col = 0;
+            const float sv = warp_reduce_scatter_sum64<R*NT, 32>(v, lane, col);
+            red[buf][wave][col] = sv;
+        } else {
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+#pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    float v = acc[r][t];
+#pragma unroll
+                    for (int off = 32; off > 0; off >>= 1) {
+                        v += __shfl_xor(v, off, 64);
+                    }
+                    if (lane == 0) {
+                        red[buf][wave][r*NT + t] = v;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (tid < R*NT) {
+            const int r = tid / NT, t = tid % NT;
+            const int g = grp*R + r;
+            if (g < n_rows) {
+                int s = 0;
+                while (s + 1 < args.n && g >= args.row0[s + 1]) {
+                    ++s;
+                }
+                const int rows = args.row0[s + 1] - args.row0[s];
+                args.dst[s][(int64_t) t*rows + (g - args.row0[s])] =
+                    ((red[buf][0][tid] + red[buf][1][tid]) + red[buf][2][tid]) + red[buf][3][tid];
+            }
+        }
+    }
+}
+
 bool ggml_cuda_bf16mv_multi_supported(const ggml_tensor * mm) {
     static const int enabled = hc_dec_env("GGML_CUDA_BF16MV_MULTI", 1);
     const ggml_tensor * w = mm->src[0];
@@ -738,6 +852,18 @@ bool ggml_cuda_bf16mv_multi(ggml_backend_cuda_context & ctx, const ggml_tensor *
         // 5..8 tokens: several slots' MTP verifies in one batch (-np 2: 6 tokens fell back to MMVF's bf16 path, ~42 us)
         // GGML_CUDA_BF16NT_RS (default 1): reduce-scatter epilogue
         static const int bf16nt_rs = hc_dec_env("GGML_CUDA_BF16NT_RS", 1);
+        static const int bf16nt_xr = hc_dec_env("GGML_CUDA_BF16NT_XR", 1);
+        if (bf16nt_xr && nt <= 4 && K == 2048*BF16MV_NP) {
+            const int n_grp = (n_rows + BF16NT_R - 1)/BF16NT_R;
+            const dim3 grid_xr(std::min(n_grp, ggml_cuda_info().devices[ctx.device].nsm));
+            switch (nt) {
+                case 2:  bf16mv_nt_xr<2><<<grid_xr, 256, 0, ctx.stream()>>>(args, (const float *) x->data, xs, bf16nt_rs); break;
+                case 3:  bf16mv_nt_xr<3><<<grid_xr, 256, 0, ctx.stream()>>>(args, (const float *) x->data, xs, bf16nt_rs); break;
+                default: bf16mv_nt_xr<4><<<grid_xr, 256, 0, ctx.stream()>>>(args, (const float *) x->data, xs, bf16nt_rs); break;
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return true;
+        }
         switch (nt) {
             case 2:  bf16mv_nt_dec<2><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs, bf16nt_rs); break;
             case 3:  bf16mv_nt_dec<3><<<grid, 256, 0, ctx.stream()>>>(args, (const float *) x->data, K, xs, bf16nt_rs); break;
