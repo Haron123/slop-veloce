@@ -73,6 +73,11 @@ GGML_API bool ggml_gallocr_alloc_graph(ggml_gallocr_t galloc, struct ggml_cgraph
 
 GGML_API size_t ggml_gallocr_get_buffer_size(ggml_gallocr_t galloc, int buffer_id);
 
+// memory freed while planning a graph at node i is reused from node i+n_nodes on (0 = off, the default): no fused
+// backend launch then finds an output over an input that died inside its run of nodes, so the fusion decisions do not
+// depend on the memory plan (and so on the graph history); costs compute-buffer size
+GGML_API void ggml_gallocr_set_quarantine(ggml_gallocr_t galloc, int n_nodes);
+
 // Utils
 // Create a buffer and allocate all the tensors in a ggml_context
 // ggml_backend_alloc_ctx_tensors_from_buft_size returns the size of the buffer that would be allocated by ggml_backend_alloc_ctx_tensors_from_buft

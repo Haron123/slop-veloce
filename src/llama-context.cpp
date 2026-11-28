@@ -747,6 +747,16 @@ void llama_context::graph_cache2_reset() {
     }
 }
 
+// GGML_ALLOC_QUARANTINE=N (default 32, 0 = off): the context's schedulers reuse memory freed at node i only from node
+// i+N on (ggml_gallocr_set_quarantine). Fused backend launches then never find an output over an input that died inside
+// their run, so whether a run is fused no longer depends on the memory plan, which follows the graph history (the plan
+// of a larger ubatch is reused while the sizes fit): the same tokens came out differently depending on what ran before
+// (HC combine + norm and MoE top-k fused or not). 32 covers the longest fused runs; ubatch 512 compute buffer 113 -> 218 MiB
+static void llama_sched_set_quarantine(ggml_backend_sched_t sched) {
+    static const int n = [] { const char * e = getenv("GGML_ALLOC_QUARANTINE"); return e ? atoi(e) : 32; }();
+    ggml_backend_sched_set_alloc_quarantine(sched, n);
+}
+
 void llama_context::sched_reserve() {
     if (!sched_need_reserve) {
         return;
@@ -784,6 +794,7 @@ void llama_context::sched_reserve() {
     gf_res_prev_active = nullptr;
 
     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
+    llama_sched_set_quarantine(sched.get());
 
     llama_memory_context_ptr mctx;
     if (memory) {
@@ -819,6 +830,7 @@ void llama_context::sched_reserve() {
                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
                 cparams.pipeline_parallel = false;
                 sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
+                llama_sched_set_quarantine(sched.get());
                 gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
             }
             if (!gf) {
@@ -1761,6 +1773,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                 gslots.emplace_back();
                 gslots.back().sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(),
                         gf_res_reserve->get_max_nodes(), cparams.pipeline_parallel, cparams.op_offload));
+                llama_sched_set_quarantine(gslots.back().sched.get());
                 gslots.back().meta_slot = meta_slot_new();
                 pick = gslots.size() - 1;
             } else {

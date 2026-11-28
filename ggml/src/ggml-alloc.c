@@ -479,7 +479,7 @@ struct node_alloc {
     struct tensor_alloc src[GGML_MAX_SRC];
 };
 
-// a block freed while planning a graph, held back for a few nodes (see ggml_gallocr_quarantine)
+// a block freed while planning a graph, held back for a few nodes (see ggml_gallocr_set_quarantine)
 struct galloc_qfree {
     struct ggml_dyn_tallocr * alloc;
     struct buffer_address     addr;
@@ -493,7 +493,8 @@ struct ggml_gallocr {
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
     int n_buffers;
 
-    // blocks freed while planning, reused only some nodes later
+    // blocks freed while planning, reused only q_n nodes later (ggml_gallocr_set_quarantine, 0 = off)
+    int  q_n;
     struct galloc_qfree * qfree;
     int  n_qfree;
     int  cap_qfree;
@@ -612,27 +613,20 @@ static bool ggml_gallocr_is_allocated(ggml_gallocr_t galloc, struct ggml_tensor 
         || ggml_gallocr_is_own(galloc, t); // tensor will be allocated by galloc
 }
 
-// GGML_ALLOC_QUARANTINE=N (default 32, 0 = off): memory freed at node i is reused from node i+N on.
+// quarantine (ggml_gallocr_set_quarantine, off by default): memory freed at node i is reused from node i+n on.
 // A fused backend launch covers a run of consecutive nodes: it reads the run's inputs while it writes the run's outputs.
 // Without the delay the plan can put an output over an input that died inside the run; the backend then refuses the
 // fusion and computes those nodes unfused, which rounds differently. The plan depends on the graph history (the plan of
 // a larger ubatch is reused while the sizes fit), so the same tokens came out differently depending on what ran before
 // (HC combine + norm, MoE top-k; the target's second graph slot drifted from the default for that reason).
-// 32 covers the longest fused runs (ggml_can_fuse_subgraph takes up to 31 nodes); costs some compute-buffer size.
-static int ggml_gallocr_quarantine(void) {
-    static int n = -1;
-    if (n < 0) {
-        const char * e = getenv("GGML_ALLOC_QUARANTINE");
-        n = e ? atoi(e) : 32;
-        if (n < 0) {
-            n = 0;
-        }
-    }
-    return n;
+// It grows the compute buffer (an LLM context at ubatch 512: 113 -> 218 MiB; a vision encoder with its large attention
+// tensors: over 1 GB), so only the callers that want it turn it on.
+void ggml_gallocr_set_quarantine(ggml_gallocr_t galloc, int n_nodes) {
+    galloc->q_n = n_nodes > 0 ? n_nodes : 0;
 }
 
 static void ggml_gallocr_free_bytes(ggml_gallocr_t galloc, struct ggml_dyn_tallocr * alloc, struct buffer_address addr, size_t size) {
-    const int q = ggml_gallocr_quarantine();
+    const int q = galloc->q_n;
     if (q == 0 || !galloc->q_active) {
         ggml_dyn_tallocr_free_bytes(alloc, addr, size);
         return;
