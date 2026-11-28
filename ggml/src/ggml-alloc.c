@@ -479,11 +479,26 @@ struct node_alloc {
     struct tensor_alloc src[GGML_MAX_SRC];
 };
 
+// a block freed while planning a graph, held back for a few nodes (see ggml_gallocr_quarantine)
+struct galloc_qfree {
+    struct ggml_dyn_tallocr * alloc;
+    struct buffer_address     addr;
+    size_t                    size;
+    int                       release_at; // node index from which the block may be reused
+};
+
 struct ggml_gallocr {
     ggml_backend_buffer_type_t * bufts; // [n_buffers]
     struct vbuffer ** buffers; // [n_buffers]
     struct ggml_dyn_tallocr ** buf_tallocs; // [n_buffers]
     int n_buffers;
+
+    // blocks freed while planning, reused only some nodes later
+    struct galloc_qfree * qfree;
+    int  n_qfree;
+    int  cap_qfree;
+    bool q_active;
+    int  q_node;
 
     struct ggml_hash_set hash_set;
     struct hash_node * hash_values; // [hash_set.size]
@@ -576,6 +591,7 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     free(galloc->buf_tallocs);
     free(galloc->node_allocs);
     free(galloc->leaf_allocs);
+    free(galloc->qfree);
     free(galloc);
 }
 
@@ -594,6 +610,54 @@ static bool ggml_gallocr_is_allocated(ggml_gallocr_t galloc, struct ggml_tensor 
     return t->data != NULL // tensor data already set externally
         || t->buffer // tensor on external buffer (but not yet allocated)
         || ggml_gallocr_is_own(galloc, t); // tensor will be allocated by galloc
+}
+
+// GGML_ALLOC_QUARANTINE=N (default 32, 0 = off): memory freed at node i is reused from node i+N on.
+// A fused backend launch covers a run of consecutive nodes: it reads the run's inputs while it writes the run's outputs.
+// Without the delay the plan can put an output over an input that died inside the run; the backend then refuses the
+// fusion and computes those nodes unfused, which rounds differently. The plan depends on the graph history (the plan of
+// a larger ubatch is reused while the sizes fit), so the same tokens came out differently depending on what ran before
+// (HC combine + norm, MoE top-k; the target's second graph slot drifted from the default for that reason).
+// 32 covers the longest fused runs (ggml_can_fuse_subgraph takes up to 31 nodes); costs some compute-buffer size.
+static int ggml_gallocr_quarantine(void) {
+    static int n = -1;
+    if (n < 0) {
+        const char * e = getenv("GGML_ALLOC_QUARANTINE");
+        n = e ? atoi(e) : 32;
+        if (n < 0) {
+            n = 0;
+        }
+    }
+    return n;
+}
+
+static void ggml_gallocr_free_bytes(ggml_gallocr_t galloc, struct ggml_dyn_tallocr * alloc, struct buffer_address addr, size_t size) {
+    const int q = ggml_gallocr_quarantine();
+    if (q == 0 || !galloc->q_active) {
+        ggml_dyn_tallocr_free_bytes(alloc, addr, size);
+        return;
+    }
+    if (galloc->n_qfree == galloc->cap_qfree) {
+        galloc->cap_qfree = galloc->cap_qfree ? 2*galloc->cap_qfree : 256;
+        galloc->qfree = (struct galloc_qfree *) realloc(galloc->qfree, galloc->cap_qfree*sizeof(struct galloc_qfree));
+        GGML_ASSERT(galloc->qfree != NULL);
+    }
+    struct galloc_qfree f = { alloc, addr, size, galloc->q_node + q };
+    galloc->qfree[galloc->n_qfree++] = f;
+}
+
+// give back the held blocks whose delay ran out, in the order they were freed
+static void ggml_gallocr_release_held(ggml_gallocr_t galloc, int upto) {
+    int w = 0;
+    for (int k = 0; k < galloc->n_qfree; ++k) {
+        const struct galloc_qfree f = galloc->qfree[k];
+        if (f.release_at <= upto) {
+            ggml_dyn_tallocr_free_bytes(f.alloc, f.addr, f.size);
+        } else {
+            galloc->qfree[w++] = f;
+        }
+    }
+    galloc->n_qfree = w;
 }
 
 // free the extra space at the end if the new tensor is smaller
@@ -616,7 +680,7 @@ static void ggml_gallocr_free_extra_space(ggml_gallocr_t galloc, struct ggml_ten
         p_addr.offset += node_size;
         size_t extra_size = parent_size - node_size;
         AT_PRINTF("freeing extra %zu bytes from parent %s for %s\n", extra_size, parent->name, node->name);
-        ggml_dyn_tallocr_free_bytes(p_alloc, p_addr, extra_size);
+        ggml_gallocr_free_bytes(galloc, p_alloc, p_addr, extra_size);
     }
 }
 
@@ -707,7 +771,7 @@ static void ggml_gallocr_free_node(ggml_gallocr_t galloc, struct ggml_tensor * n
     remove_allocated_tensor(alloc, hn->addr, node);
 #endif
 
-    ggml_dyn_tallocr_free_bytes(alloc, hn->addr, size);
+    ggml_gallocr_free_bytes(galloc, alloc, hn->addr, size);
     hn->allocated = false;
 }
 
@@ -761,9 +825,16 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     }
 
     // allocate tensors
+    galloc->n_qfree  = 0;
+    galloc->q_active = true;
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         int buffer_id = get_node_buffer_id(node_buffer_ids, i);
+
+        galloc->q_node = i;
+        if (galloc->n_qfree > 0) {
+            ggml_gallocr_release_held(galloc, i);
+        }
 
         // allocate parents (only leafs need to be allocated at this point)
         for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -820,6 +891,8 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
             AT_PRINTF("\n");
         }
     }
+    galloc->q_active = false;
+    ggml_gallocr_release_held(galloc, INT_MAX);
 }
 
 static bool ggml_gallocr_reserve_n_impl(
