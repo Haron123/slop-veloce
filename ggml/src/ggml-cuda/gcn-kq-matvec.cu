@@ -885,7 +885,10 @@ void ggml_cuda_gcn_kq_matvec(ggml_backend_cuda_context & ctx, const ggml_tensor 
         ([] { const char * e = getenv("GGML_CUDA_KQMV_EARLY"); return !e || atoi(e) != 0; }() ? 2 : 0);
     const int nit = (int) (K / QK_K)*8;
     // lanes per row: about 8 items per lane (one item = 32 values)
-    const int lpr = lpr_env ? lpr_env : nit >= 512 ? 64 : nit >= 256 ? 32 : nit >= 96 ? 16 : 8;
+    // (an override must be an instantiated width: any other value launched the 8-lane kernel on a grid sized for it,
+    // so rows went missing)
+    const bool lpr_ok = lpr_env == 8 || lpr_env == 16 || lpr_env == 32 || lpr_env == 64;
+    const int lpr = lpr_ok ? lpr_env : nit >= 512 ? 64 : nit >= 256 ? 32 : nit >= 96 ? 16 : 8;
     const int64_t groups = (M + 256/lpr - 1)/(256/lpr);
     // row groups per block: long spans, but >= ~480 blocks (8 per CU) where the rows allow
     const int rg = rg_env ? rg_env : (int) std::max<int64_t>(1, std::min<int64_t>(8, groups/480));
