@@ -2267,7 +2267,7 @@ struct ggml_backend_meta_context {
     comm_stage_inputs_t comm_stage_inputs = nullptr;
     struct blob_inputs {
         static constexpr int RING     = 8;  // matches the scheduler staging ring (host graphs in flight)
-        static constexpr int ENTRIES = 64;
+        static constexpr int ENTRIES = GGML_BACKEND_BLOB_MAX_ENTRIES;
         struct slot {
             ggml_backend_buffer_ptr    blob;  // pinned: bytes of all staged inputs of one step
             ggml_backend_buffer_ptr    plan;  // pinned: ggml_backend_blob_entry[ENTRIES]
@@ -2548,7 +2548,7 @@ static bool ggml_backend_meta_stage_host_input(ggml_backend_t backend, ggml_tens
         if (!slot.plan) {
             ggml_backend_dev_t dev = ggml_backend_get_device(ggml_backend_meta_simple_backend(backend, 0));
             slot.plan.reset(ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(dev),
-                            meta_blob_t::ENTRIES * sizeof(struct ggml_backend_blob_entry)));
+                            meta_blob_t::ENTRIES * sizeof(struct ggml_backend_blob_entry) + GGML_BACKEND_BLOB_MAX_BLOCKS));
         }
         struct ggml_backend_blob_entry * plan = (struct ggml_backend_blob_entry *) ggml_backend_buffer_get_base(slot.plan.get());
         struct ggml_backend_blob_entry & e = plan[slot.n_entries];
@@ -2589,7 +2589,7 @@ static bool ggml_backend_meta_stage_host_input(ggml_backend_t backend, ggml_tens
     if (!slot.plan) {
         ggml_backend_dev_t dev = ggml_backend_get_device(ggml_backend_meta_simple_backend(backend, 0));
         slot.plan.reset(ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(dev),
-                        meta_blob_t::ENTRIES * sizeof(struct ggml_backend_blob_entry)));
+                        meta_blob_t::ENTRIES * sizeof(struct ggml_backend_blob_entry) + GGML_BACKEND_BLOB_MAX_BLOCKS));
     }
     {
         static const bool dbg = [] { const char * e = getenv("GGML_META_BLOB_DEBUG"); return e && atoi(e) != 0; }();
@@ -2626,7 +2626,26 @@ static void ggml_backend_meta_flush_blob(ggml_backend_t backend) {
     GGML_ASSERT(slot.plan && (slot.direct || slot.blob));
     const void * blob = slot.direct ? nullptr : ggml_backend_buffer_get_base(slot.blob.get());
     struct ggml_backend_blob_entry * plan = (struct ggml_backend_blob_entry *) ggml_backend_buffer_get_base(slot.plan.get());
-    GGML_ASSERT(ctx->comm_stage_inputs(ctx->comm_ctx, plan, blob, slot.n_entries));
+    // chunked scatter (GGML_META_BLOB_CHUNK bytes per block, default 16 KiB; 0: one block per entry): a single block per
+    // input pulled the large decode inputs over PCIe ~4 KB at a time (67K context: 147 us per GPU per verify)
+    static const int64_t chunk = [] { const char * e = getenv("GGML_META_BLOB_CHUNK"); return e ? atoll(e) : (int64_t) 16384; }();
+    uint8_t * bmap = (uint8_t *) (plan + meta_blob_t::ENTRIES);
+    int n_blocks = 0;
+    for (int i = 0; i < slot.n_entries; ++i) {
+        const uint64_t bytes = plan[i].rows * std::max(plan[i].row[0], plan[i].row[1]);
+        int nb = chunk > 0 ? (int) std::min<uint64_t>((bytes + chunk - 1)/chunk, 64) : 1;
+        nb = std::max(nb, 1);
+        if (n_blocks + nb > GGML_BACKEND_BLOB_MAX_BLOCKS) {
+            nb = std::max(1, GGML_BACKEND_BLOB_MAX_BLOCKS - n_blocks - (slot.n_entries - 1 - i));
+        }
+        plan[i].blk0 = (uint32_t) n_blocks;
+        plan[i].nblk = (uint32_t) nb;
+        for (int k = 0; k < nb; ++k) {
+            bmap[n_blocks + k] = (uint8_t) i;
+        }
+        n_blocks += nb;
+    }
+    GGML_ASSERT(ctx->comm_stage_inputs(ctx->comm_ctx, plan, blob, n_blocks));
     for (size_t j = 0; j < 2; j++) {
         ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
         if (slot.done[j] == nullptr) {

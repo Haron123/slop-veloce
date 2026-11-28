@@ -127,7 +127,11 @@ extern "C" {
         uint64_t row[2];      // bytes per dst row of child j (0: child has no share)
         uint64_t rows;        // row count
         uint64_t src_stride;  // bytes between source rows (within the full input)
+        uint32_t blk0;        // first scatter block of the entry (the plan is followed by a uint8 block -> entry map)
+        uint32_t nblk;        // scatter blocks of the entry (its bytes split in equal element ranges)
     };
+    #define GGML_BACKEND_BLOB_MAX_BLOCKS  512
+    #define GGML_BACKEND_BLOB_MAX_ENTRIES 64  // plan entries before the block map
 
 
     struct ggml_backend_i {

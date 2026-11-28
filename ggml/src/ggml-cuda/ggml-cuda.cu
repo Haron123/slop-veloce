@@ -9958,8 +9958,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute_impl(ggml_backend_t back
 // not apply (the meta backend then runs its usual loop). GGML_CUDA_AR_CHAIN=0 off.
 // one block per staged input entry: copy the lane's share of the input bytes from the pinned staging blob into the
 // lane backend's device buffer. plan and blob live in pinned host memory, written by the meta backend before launch.
-__global__ void ggml_cuda_blob_scatter(const struct ggml_backend_blob_entry * plan, const char * blob, int lane) {
-    const struct ggml_backend_blob_entry & e = plan[blockIdx.x];
+__global__ void ggml_cuda_blob_scatter(const struct ggml_backend_blob_entry * plan, const char * blob, int lane, int n_entries_max) {
+    // the block -> entry map follows the n_entries_max plan entries
+    const int ei = ((const uint8_t *) (plan + n_entries_max))[blockIdx.x];
+    const struct ggml_backend_blob_entry & e = plan[ei];
     const uint64_t row = e.row[lane];
     if (row == 0) {
         return;
@@ -9972,7 +9974,12 @@ __global__ void ggml_cuda_blob_scatter(const struct ggml_backend_blob_entry * pl
     const bool vec = (row % 16 == 0) && (stride % 16 == 0) &&
         ((reinterpret_cast<uintptr_t>(dst) & 15) == 0) && ((reinterpret_cast<uintptr_t>(src) & 15) == 0);
     const uint64_t span = vec ? row >> 4 : row; // elements per row: vec4 or byte
-    for (uint64_t i = threadIdx.x; i < rows * span; i += blockDim.x) {
+    // this block's share of the entry's elements
+    const uint64_t total = rows * span;
+    const uint64_t per   = (total + e.nblk - 1) / e.nblk;
+    const uint64_t i0    = (uint64_t) (blockIdx.x - e.blk0) * per;
+    const uint64_t i1    = i0 + per < total ? i0 + per : total;
+    for (uint64_t i = i0 + threadIdx.x; i < i1; i += blockDim.x) {
         const uint64_t r = i / span, c = i - r * span;
         if (vec) {
             *(uint4 *) (dst + r * row + c * 16) = *(const uint4 *) (src + r * stride + c * 16);
@@ -9991,8 +9998,9 @@ static bool ggml_backend_cuda_comm_stage_inputs(void * comm_ctx_v, const void * 
     for (size_t j = 0; j < comm->backends.size(); ++j) {
         auto * ctx = (ggml_backend_cuda_context *) comm->backends[j]->context;
         ggml_cuda_set_device(ctx->device);
+        // n_entries: the scatter block count (the plan's block map: GGML_META_BLOB_CHUNK)
         ggml_cuda_blob_scatter<<<n_entries, 256, 0, ctx->stream()>>>(
-            (const struct ggml_backend_blob_entry *) plan, (const char *) blob, (int) j);
+            (const struct ggml_backend_blob_entry *) plan, (const char *) blob, (int) j, GGML_BACKEND_BLOB_MAX_ENTRIES);
     }
     return true;
 }
