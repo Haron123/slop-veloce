@@ -177,9 +177,12 @@ llama_context::llama_context(
     // 100.3 -> 107.7 t/s, identical output). LLAMA_GRAPH_CACHE2=0 off, =2 every context.
     // Also MTP contexts without ctx_other (GLM-5.3: its drafter rebuilt both graphs on every step, ~2 ms of host time
     // per draft call and per catch-up)
+    // Default 2 (every context) since GGML_ALLOC_QUARANTINE made the fusion decisions independent of the memory plan:
+    // the target's verify graph keeps its own slot while prompt ubatches run on the primary one (no verify rebuild per
+    // agent turn), with outputs identical to 1 (drafter contexts only)
     {
         const char * e = getenv("LLAMA_GRAPH_CACHE2");
-        const int v = e ? atoi(e) : 1;
+        const int v = e ? atoi(e) : 2;
         graph_cache2 = v >= 2 || (v == 1 && (cparams.ctx_other != nullptr || cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP));
         const char * en = getenv("LLAMA_GRAPH_CACHE_N");
         graph_cache_n = std::max(2, en ? atoi(en) : 2);
