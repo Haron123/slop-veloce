@@ -711,8 +711,36 @@ static void moe_iq_flat_go(const moe_iq_args & a, const int lpr, const int pf, c
 #undef MOE_IQ_FLAT_GO
 }
 
+// GGML_CUDA_MOE_DUP_STATS=1 (diagnostics): distinct experts vs (token, expert) slots of the coalesced MoE calls
+// (MTP verify at 3 tokens: 0.71-0.72; a block per expert doing all its tokens with the weights decoded once was 0.3 ms
+// slower per verify: the owner blocks' longer runs outweigh the saved loads, backups/moe-group-owner-20261128.patch)
+static __device__ unsigned long long moe_dup_slots = 0, moe_dup_unique = 0, moe_dup_calls = 0;
+static __global__ void moe_dup_stats_kernel(const int32_t * ids, const int64_t s1, const int n_used, const int n_slots) {
+    if (threadIdx.x != 0) {
+        return;
+    }
+    int uniq = 0;
+    for (int s = 0; s < n_slots; ++s) {
+        const int e = ids[(s / n_used)*s1 + s % n_used];
+        bool seen = false;
+        for (int r = 0; r < s && !seen; ++r) {
+            seen = ids[(r / n_used)*s1 + r % n_used] == e;
+        }
+        uniq += !seen;
+    }
+    moe_dup_slots += n_slots; moe_dup_unique += uniq;
+    if (++moe_dup_calls % 2048 == 0) {
+        printf("moe dup stats: %llu calls, slots %llu, distinct experts %llu (%.3f)\n", moe_dup_calls, moe_dup_slots, moe_dup_unique,
+               (double) moe_dup_unique/(double) moe_dup_slots);
+    }
+}
+
 template <ggml_type type, bool GLU>
 static void moe_iq_coal_go(const moe_iq_args & a, const int lpr, const int rg) {
+    static const bool dup_stats = [] { const char * e = getenv("GGML_CUDA_MOE_DUP_STATS"); return e && atoi(e) != 0; }();
+    if (dup_stats && a.n_slots > (int) a.n_used) {
+        moe_dup_stats_kernel<<<1, 64, 0, a.stream>>>(a.dr.ids, a.dr.s1, (int) a.n_used, (int) a.n_slots);
+    }
     static const int rpl_env = [] { const char * e = getenv("GGML_CUDA_MOE_IQ_RPL"); return e ? atoi(e) : 4; }();
     // GGML_CUDA_MOE_IQ_RPL = lanes per row (1 / 2 / 4) for the short-row single projections, 0 off
     if (!GLU && rpl_env && lpr == 8 && a.ne00/QK8_1 <= 32) {
