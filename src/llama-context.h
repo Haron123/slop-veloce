@@ -322,6 +322,18 @@ private:
         int64_t part_n = 0;
     } topk;
 
+    // llama_set_logits_topk(only) left the full rows on the device: a row of the last ubatch is copied out when it is
+    // asked for (get_logits_ith), as long as no later graph has run (the output tensor still holds it)
+    struct {
+        bool                 on     = false; // this decode skipped the full rows
+        bool                 order  = true;  // outputs in batch order (no swaps): device row = row
+        ggml_tensor        * t      = nullptr;
+        ggml_backend_t       be     = nullptr;
+        int64_t              row0   = 0, n = 0;
+        std::vector<uint8_t> have;
+    } lz_rows;
+    bool lz_rows_fetch(int64_t j); // false: not fetchable
+
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true
     std::vector<buffer_view<float>> embd_layer_inp;

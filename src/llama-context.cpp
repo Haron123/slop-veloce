@@ -1080,7 +1080,29 @@ enum llama_pooling_type llama_context::pooling_type() const {
 float * llama_context::get_logits() {
     output_reorder();
 
+    if (lz_rows.on) {
+        for (int64_t j = 0; j < (int64_t) lz_rows.have.size(); ++j) {
+            if (!lz_rows_fetch(j)) {
+                LLAMA_LOG_ERROR("%s: logits row %lld was left on the device and is no longer available\n", __func__, (long long) j);
+                return nullptr;
+            }
+        }
+    }
     return logits.data;
+}
+
+bool llama_context::lz_rows_fetch(int64_t j) {
+    if (!lz_rows.on || j < 0 || j >= (int64_t) lz_rows.have.size() || lz_rows.have[j]) {
+        return true;
+    }
+    if (!lz_rows.order || lz_rows.t == nullptr || j < lz_rows.row0 || j >= lz_rows.row0 + lz_rows.n || logits.data == nullptr) {
+        return false;
+    }
+    const int64_t n_vocab = model.vocab.n_tokens();
+    synchronize();
+    ggml_backend_tensor_get(lz_rows.t, logits.data + j*n_vocab, (size_t) (j - lz_rows.row0)*n_vocab*sizeof(float), (size_t) n_vocab*sizeof(float));
+    lz_rows.have[j] = 1;
+    return true;
 }
 
 int64_t llama_context::output_resolve_row(int32_t i) const {
@@ -1121,6 +1143,9 @@ float * llama_context::get_logits_ith(int32_t i) {
         }
 
         const int64_t j = output_resolve_row(i);
+        if (!lz_rows_fetch(j)) {
+            throw std::runtime_error("the row was left on the device (llama_set_logits_topk only) and is no longer available");
+        }
         return logits.data + j*model.vocab.n_tokens();
     } catch (const std::exception & err) {
         LLAMA_LOG_ERROR("%s: invalid logits id %d, reason: %s\n", __func__, i, err.what());
@@ -2240,6 +2265,8 @@ int llama_context::decode(const llama_batch & batch_inp) {
     n_queued_tokens += n_tokens_all;
 
     output_swaps.clear();
+    lz_rows.on = false;
+    lz_rows.t  = nullptr;
 
     sched_reserve();
 
@@ -2403,6 +2430,16 @@ int llama_context::decode(const llama_batch & batch_inp) {
                     }
                 } else if (cparams.logits_topk_only && res->t_topk_ids != nullptr) {
                     // llama_set_logits_topk(only): the caller reads the top-k candidates, the full rows stay on the device
+                    // (a row asked for later is copied from t_logits while it holds this ubatch: lz_rows)
+                    if (!lz_rows.on) {
+                        lz_rows.have.assign((size_t) n_outputs_all, 0);
+                    }
+                    lz_rows.on = true;
+                    const bool simple = t_logits->ne[0] == n_vocab && t_logits->nb[1] == (size_t) n_vocab*sizeof(float);
+                    lz_rows.t    = simple ? t_logits : nullptr;
+                    lz_rows.be   = backend_res;
+                    lz_rows.row0 = n_outputs_prev;
+                    lz_rows.n    = n_outputs;
                 } else if (t_logits->ne[0] < n_vocab) {
                     // a reduced-vocabulary head (MTP draft vocabulary): the first ne[0] ids per row, the rest -inf
                     const int64_t nv = t_logits->ne[0];
@@ -2628,6 +2665,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
             }
         }
     }
+    lz_rows.order = output_swaps.empty();
 
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();

@@ -745,9 +745,14 @@ int32_t common_sampler_logits_topk_need(const struct common_sampler * gsmpl) {
     if (!gsmpl) {
         return 0;
     }
-    // greedy_lz / topk_fast_lz read the device top-k too, but a rejected token or a forcing budget needs the full row:
-    // 0 keeps the full rows on the host
-    return gsmpl->greedy ? 1 : gsmpl->topk_fast;
+    // greedy_lz / topk_fast_lz read the device top-k too; a rejected token or a forcing budget needs the full row, which
+    // the context then copies from the device on demand (llama_get_logits_ith; LLAMA_SAMPLER_LAZY_ROWS=0: keep the
+    // full rows on the host for them)
+    static const bool lazy_rows = [] { const char * e = getenv("LLAMA_SAMPLER_LAZY_ROWS"); return !e || atoi(e) != 0; }();
+    if (gsmpl->greedy || (lazy_rows && gsmpl->greedy_lz)) {
+        return 1;
+    }
+    return gsmpl->topk_fast > 0 ? gsmpl->topk_fast : (lazy_rows ? gsmpl->topk_fast_lz : 0);
 }
 
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
