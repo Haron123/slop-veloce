@@ -16,6 +16,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <unordered_map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -540,7 +541,14 @@ struct ggml_backend_meta_buffer_context {
     // The size of the split state cache is unbounded and can theoretically grow infinitely large.
     // However, it is also expensive to build and clearing it on every rebuild in ggml_backend_meta_graph_compute is too expensive.
     static constexpr size_t nbtc = GGML_TENSOR_SIZE - sizeof(ggml_tensor::padding);
-    std::map<std::pair<const ggml_tensor *, bool>, std::pair<ggml_backend_meta_split_state, char[nbtc]>> split_state_cache;
+    // hashed (only find / insert / clear, never iterated): the ordered map's log-depth walks were a visible part of a graph
+    // rebuild's host time (every compute tensor is looked up several times)
+    struct ss_key_hash {
+        size_t operator()(const std::pair<const ggml_tensor *, bool> & k) const {
+            return std::hash<uintptr_t>()(((uintptr_t) k.first) ^ (uintptr_t) k.second);
+        }
+    };
+    std::unordered_map<std::pair<const ggml_tensor *, bool>, std::pair<ggml_backend_meta_split_state, char[nbtc]>, ss_key_hash> split_state_cache;
 
     int debug;
 
@@ -1397,8 +1405,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state_im
     }
 
     if (it == buf_ctx->split_state_cache.end()) {
-        buf_ctx->split_state_cache[key].first = calculate_split_state();
-        memcpy(buf_ctx->split_state_cache[key].second, tensor, sizeof(buf_ctx->split_state_cache[key].second));
+        // computed first: it may fill (or drop) the cache for the sources; then one insert
+        const ggml_backend_meta_split_state ss_new = calculate_split_state();
+        it = buf_ctx->split_state_cache.try_emplace(key).first;
+        it->second.first = ss_new;
+        memcpy(it->second.second, tensor, sizeof(it->second.second));
         if (buf_ctx->debug > 0) {
             std::string srcs_info;
             for (size_t i = 0; i < GGML_MAX_SRC; i++) {
@@ -1431,10 +1442,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state_im
             }
             GGML_LOG_DEBUG("SPLIT_STATE: {%s} -> %s[%s, %s, {%s}]\n", srcs_info.c_str(), tensor->name, ggml_op_name(tensor->op),
                 ggml_backend_meta_split_axis_name(buf_ctx->split_state_cache[key].first.axis), ne_info.c_str());
+            it = buf_ctx->split_state_cache.find(key); // the debug queries above may have inserted entries
         }
     }
 
-    ggml_backend_meta_split_state ret = buf_ctx->split_state_cache[key].first;
+    ggml_backend_meta_split_state ret = it->second.first;
     GGML_ASSERT(ret.axis != GGML_BACKEND_SPLIT_AXIS_NONE);
 #ifndef NDEBUG
     if (ret.axis >= 0 && ret.axis < GGML_MAX_DIMS) {
