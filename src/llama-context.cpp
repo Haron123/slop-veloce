@@ -3328,13 +3328,57 @@ private:
 
 class llama_io_read_host : public llama_io_read_i {
 public:
-    llama_io_read_host(const uint8_t * p, size_t len) : ptr(p), buf_size(len) {}
+    llama_io_read_host(const uint8_t * p, size_t len, llama_context * lctx = nullptr) : ptr(p), buf_size(len), lctx(lctx) {}
 
     ~llama_io_read_host() {
+        // lctx (a sequence state load): the tensors' bytes go through a pinned staging buffer and async uploads on their
+        // backends, each copy into the staging overlapping the previous upload; one synchronize at the end. A blocking
+        // set from pageable memory ran at ~2.7 GB/s (a 113 MiB recurrent-state checkpoint restore: 42 ms per agent
+        // turn). LLAMA_STATE_LOAD_PINNED=0: blocking sets as before
+        static const bool pinned_env = [] { const char * e = getenv("LLAMA_STATE_LOAD_PINNED"); return !e || atoi(e) != 0; }();
+        if (pinned_env && lctx != nullptr && flush_pinned()) {
+            return;
+        }
         // flush the reads
         for (const auto & rinfo : rinfos) {
             ggml_backend_tensor_set(rinfo.tensor, rinfo.ptr, rinfo.offset, rinfo.size);
         }
+    }
+
+    bool flush_pinned() {
+        size_t total = 0;
+        ggml_backend_buffer_type_t host_buft = nullptr;
+        for (const auto & r : rinfos) {
+            total += GGML_PAD(r.size, 256);
+            ggml_backend_t be = lctx->state_async_backend(ggml_backend_buffer_get_type(r.tensor->buffer));
+            if (be == nullptr) {
+                return false;
+            }
+            if (!host_buft) {
+                host_buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(be));
+            }
+        }
+        if (host_buft == nullptr || total < (1u << 20)) {
+            return false;
+        }
+        auto & pin = lctx->state_load_pinned;
+        if (!pin || ggml_backend_buffer_get_size(pin.get()) < total) {
+            lctx->synchronize(); // no upload from the old staging may be in flight
+            pin.reset(ggml_backend_buft_alloc_buffer(host_buft, total));
+            if (!pin) {
+                return false;
+            }
+        }
+        uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(pin.get());
+        size_t off = 0;
+        for (const auto & r : rinfos) {
+            ggml_backend_t be = lctx->state_async_backend(ggml_backend_buffer_get_type(r.tensor->buffer));
+            memcpy(base + off, r.ptr, r.size);
+            ggml_backend_tensor_set_async(be, r.tensor, base + off, r.offset, r.size);
+            off += GGML_PAD(r.size, 256);
+        }
+        lctx->synchronize();
+        return true;
     }
 
     void read(void * dst, size_t size) override {
@@ -3368,6 +3412,7 @@ private:
     const uint8_t * ptr;
     size_t buf_size = 0;
     size_t size_read = 0;
+    llama_context * lctx = nullptr;
 
     struct read_info {
         ggml_tensor * tensor;
@@ -3967,7 +4012,7 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
 
         io = std::make_unique<llama_io_read_device>(src, size, mem_storage[seq_id_read]);
     } else {
-        io = std::make_unique<llama_io_read_host>(src, size);
+        io = std::make_unique<llama_io_read_host>(src, size, this);
     }
 
     try {

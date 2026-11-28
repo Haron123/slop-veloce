@@ -463,6 +463,8 @@ public:
         ~state_async_slot();
     };
     std::vector<std::unique_ptr<state_async_slot>> state_async_slots;
+    // host-sourced state loads (a context checkpoint restore) go through this pinned staging with async uploads
+    ggml_backend_buffer_ptr state_load_pinned;
     void state_async_finish();
     ggml_backend_t state_async_backend(ggml_backend_buffer_type_t buft) const;
 private:
