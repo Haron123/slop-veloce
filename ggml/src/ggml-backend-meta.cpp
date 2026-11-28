@@ -2275,6 +2275,7 @@ struct ggml_backend_meta_context {
             int                        n_entries = 0;
             size_t                     used       = 0;
             bool                       armed      = false;
+            bool                       direct     = false; // the plan holds absolute source addresses (no blob)
         } slots[RING];
         size_t seq = 0;  // slot = seq % RING for the step in progress
     } blob;
@@ -2538,6 +2539,31 @@ static bool ggml_backend_meta_stage_host_input(ggml_backend_t backend, ggml_tens
         }
     }
 
+    // direct (GGML_META_BLOB_DIRECT, default 1): the scatter reads the scheduler's pinned staging copy in place (data is
+    // that copy, kept until the backend finished with it): the plan holds absolute source addresses and the blob copy
+    // is skipped (the bytes were copied twice per step)
+    static const bool direct = [] { const char * e = getenv("GGML_META_BLOB_DIRECT"); return !e || atoi(e) != 0; }();
+    if (direct) {
+        // (the slot's previous scatter was waited for above: it may still have read this plan)
+        if (!slot.plan) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(ggml_backend_meta_simple_backend(backend, 0));
+            slot.plan.reset(ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(dev),
+                            meta_blob_t::ENTRIES * sizeof(struct ggml_backend_blob_entry)));
+        }
+        struct ggml_backend_blob_entry * plan = (struct ggml_backend_blob_entry *) ggml_backend_buffer_get_base(slot.plan.get());
+        struct ggml_backend_blob_entry & e = plan[slot.n_entries];
+        for (size_t j = 0; j < 2; j++) {
+            e.dst[j] = (char *) ggml_backend_meta_buffer_simple_tensor(tensor, j)->data;
+            e.src[j] = (uint64_t) (uintptr_t) data + src[j];
+            e.row[j] = row[j];
+        }
+        e.rows = rows;
+        e.src_stride = stride;
+        slot.direct = true;
+        slot.n_entries++;
+        return true;
+    }
+
     const size_t need = GGML_PAD(size, 256);
     if (!slot.blob || slot.used + need > ggml_backend_buffer_get_size(slot.blob.get())) {
         if (slot.armed) {
@@ -2597,8 +2623,8 @@ static void ggml_backend_meta_flush_blob(ggml_backend_t backend) {
     if (slot.n_entries == 0) {
         return;
     }
-    GGML_ASSERT(slot.blob && slot.plan);
-    const void * blob = ggml_backend_buffer_get_base(slot.blob.get());
+    GGML_ASSERT(slot.plan && (slot.direct || slot.blob));
+    const void * blob = slot.direct ? nullptr : ggml_backend_buffer_get_base(slot.blob.get());
     struct ggml_backend_blob_entry * plan = (struct ggml_backend_blob_entry *) ggml_backend_buffer_get_base(slot.plan.get());
     GGML_ASSERT(ctx->comm_stage_inputs(ctx->comm_ctx, plan, blob, slot.n_entries));
     for (size_t j = 0; j < 2; j++) {
@@ -2614,6 +2640,7 @@ static void ggml_backend_meta_flush_blob(ggml_backend_t backend) {
     slot.armed = true;
     slot.n_entries = 0;
     slot.used = 0;
+    slot.direct = false;
     B.seq++;
 }
 

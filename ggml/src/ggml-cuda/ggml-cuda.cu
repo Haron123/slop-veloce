@@ -9965,7 +9965,8 @@ __global__ void ggml_cuda_blob_scatter(const struct ggml_backend_blob_entry * pl
         return;
     }
     char * dst = (char *) e.dst[lane];
-    const char * src = blob + e.src[lane];
+    // blob == nullptr: e.src holds absolute (pinned host) addresses (GGML_META_BLOB_DIRECT)
+    const char * src = (const char *) ((uintptr_t) blob + e.src[lane]);
     const uint64_t rows = e.rows;
     const uint64_t stride = e.src_stride;
     const bool vec = (row % 16 == 0) && (stride % 16 == 0) &&
