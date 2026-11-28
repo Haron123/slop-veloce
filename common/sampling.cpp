@@ -174,6 +174,13 @@ struct common_sampler {
     // one pass instead of copying and sorting the whole vocab (set_logits_topk)
     int32_t topk_fast = 0;
 
+    // the same two fast paths for a sampler that also has a grammar and/or a reasoning budget (an agent client's lazy
+    // tool grammar): taken per token while the budget passes the logits through (not forcing) and the grammar is not
+    // applied before the chain; a grammar that applies then checks the sampled token as the full path does, and a
+    // rejected token is resampled exactly as there (LLAMA_SAMPLER_FAST_LAZY=0: off)
+    bool    greedy_lz    = false;
+    int32_t topk_fast_lz = 0;
+
     void reset() {
         prev.clear();
 
@@ -531,11 +538,11 @@ struct common_sampler * common_sampler_init(
         !has_logit_bias && params.n_probs == 0 && !params.backend_sampling && no_penalties && params.dry_multiplier == 0.0f &&
         params.xtc_probability <= 0.0f && params.typ_p >= 1.0f;
 
-    if (!result->greedy && chain_ok && grmr == nullptr && rbudget == nullptr && !has_logit_bias && params.n_probs == 0 &&
-            !params.backend_sampling && params.top_k > 0 && params.top_k <= 256) {
+    int32_t topk_first = 0; // top-k is the first sampler of the chain that changes anything
+    if (chain_ok && !has_logit_bias && params.n_probs == 0 && !params.backend_sampling && params.top_k > 0 && params.top_k <= 256) {
         for (const auto & cnstr : params.samplers) {
             if (cnstr == COMMON_SAMPLER_TYPE_TOP_K) {
-                result->topk_fast = params.top_k;
+                topk_first = params.top_k;
                 break;
             }
             const bool noop = (cnstr == COMMON_SAMPLER_TYPE_PENALTIES && no_penalties) ||
@@ -544,6 +551,19 @@ struct common_sampler * common_sampler_init(
             if (!noop) {
                 break;
             }
+        }
+    }
+    if (!result->greedy && grmr == nullptr && rbudget == nullptr) {
+        result->topk_fast = topk_first;
+    }
+
+    static const bool fast_lazy = [] { const char * e = getenv("LLAMA_SAMPLER_FAST_LAZY"); return !e || atoi(e) != 0; }();
+    if (fast_lazy && (grmr != nullptr || rbudget != nullptr)) {
+        result->greedy_lz = chain_ok && params.temp <= 0.0f && params.dynatemp_range == 0.0f && !has_logit_bias &&
+            params.n_probs == 0 && !params.backend_sampling && no_penalties && params.dry_multiplier == 0.0f &&
+            params.xtc_probability <= 0.0f && params.typ_p >= 1.0f;
+        if (!result->greedy_lz) {
+            result->topk_fast_lz = topk_first;
         }
     }
 
@@ -630,6 +650,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur_p   = */ gsmpl->cur_p,
         /* .greedy  = */ gsmpl->greedy,
         /* .topk_fast = */ gsmpl->topk_fast,
+        /* .greedy_lz = */ gsmpl->greedy_lz,
+        /* .topk_fast_lz = */ gsmpl->topk_fast_lz,
     };
 }
 
@@ -652,6 +674,8 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->greedy     = src->greedy;
     dst->topk_fast  = src->topk_fast;
+    dst->greedy_lz    = src->greedy_lz;
+    dst->topk_fast_lz = src->topk_fast_lz;
     dst->t_total_us = src->t_total_us;
 }
 
@@ -712,6 +736,8 @@ int32_t common_sampler_logits_topk_need(const struct common_sampler * gsmpl) {
     if (!gsmpl) {
         return 0;
     }
+    // greedy_lz / topk_fast_lz read the device top-k too, but a rejected token or a forcing budget needs the full row:
+    // 0 keeps the full rows on the host
     return gsmpl->greedy ? 1 : gsmpl->topk_fast;
 }
 
@@ -728,20 +754,49 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
+    // a grammar / reasoning budget that leave this token's logits alone (greedy_lz, topk_fast_lz): the fast paths below,
+    // then the grammar check of the full path (finish_lz)
+    bool lz = false;
+    if (!gsmpl->greedy && gsmpl->topk_fast == 0 && (gsmpl->greedy_lz || gsmpl->topk_fast_lz > 0)) {
+        const bool rb_pass = rbudget == nullptr || common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING;
+        lz = rb_pass && !(grammar_first && grammar_should_apply(gsmpl));
+    }
+    const bool    greedy    = gsmpl->greedy || (lz && gsmpl->greedy_lz);
+    const int32_t topk_fast = gsmpl->topk_fast > 0 ? gsmpl->topk_fast : (lz ? gsmpl->topk_fast_lz : 0);
+    // the full path after its chain: a grammar that applies checks the token; a rejected one is resampled with the
+    // grammar before the chain (the same steps and RNG draws as the full path)
+    auto finish_lz = [&](llama_token tok) -> llama_token {
+        if (!lz || !grammar_should_apply(gsmpl)) {
+            return tok;
+        }
+        llama_token_data       single_token_data       = { tok, 1.0f, 0.0f };
+        llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
+        llama_sampler_apply(grmr, &single_token_data_array);
+        if (single_token_data_array.data[0].logit != -INFINITY) {
+            return tok;
+        }
+        gsmpl->set_logits(ctx, idx);
+        llama_sampler_apply(rbudget, &cur_p);
+        llama_sampler_apply(grmr,    &cur_p);
+        llama_sampler_apply(chain,   &cur_p);
+        GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
+        return cur_p.data[cur_p.selected].id;
+    };
+
     // device-side top-k (llama_set_logits_topk): the greedy and top-k fast paths only need the k largest logits
-    if (gsmpl->greedy || gsmpl->topk_fast > 0) {
-        const int32_t want = gsmpl->greedy ? 1 : gsmpl->topk_fast;
+    if (greedy || topk_fast > 0) {
+        const int32_t want = greedy ? 1 : topk_fast;
         thread_local std::vector<int32_t> tk_ids;
         thread_local std::vector<float>   tk_vals;
         tk_ids.resize(want);
         tk_vals.resize(want);
         if (!llama_get_sampled_logits_ith(ctx, idx) && !llama_get_sampled_probs_ith(ctx, idx) &&
                 llama_get_logits_topk_ith(ctx, idx, tk_ids.data(), tk_vals.data(), want) == want) {
-            if (gsmpl->greedy) {
+            if (greedy) {
                 gsmpl->cur.resize(1);
                 gsmpl->cur[0] = llama_token_data{tk_ids[0], tk_vals[0], 1.0f};
                 cur_p = { gsmpl->cur.data(), 1, 0, false };
-                return tk_ids[0];
+                return finish_lz(tk_ids[0]);
             }
             gsmpl->cur.resize(want);
             for (int32_t q = 0; q < want; ++q) {
@@ -749,11 +804,11 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
             }
             cur_p = { gsmpl->cur.data(), (size_t) want, -1, true };
             llama_sampler_apply(chain, &cur_p);
-            return cur_p.data[cur_p.selected].id;
+            return finish_lz(cur_p.data[cur_p.selected].id);
         }
     }
 
-    if (gsmpl->greedy) {
+    if (greedy) {
         const float * logits = llama_get_logits_ith(ctx, idx);
         GGML_ASSERT(logits != nullptr);
         const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
@@ -761,15 +816,15 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         gsmpl->cur.resize(1);
         gsmpl->cur[0] = llama_token_data{best, logits[best], 1.0f};
         cur_p = { gsmpl->cur.data(), 1, 0, false };
-        return best;
+        return finish_lz(best);
     }
 
-    if (gsmpl->topk_fast > 0 && !llama_get_sampled_logits_ith(ctx, idx) && !llama_get_sampled_probs_ith(ctx, idx)) {
+    if (topk_fast > 0 && !llama_get_sampled_logits_ith(ctx, idx) && !llama_get_sampled_probs_ith(ctx, idx)) {
         const float * logits = llama_get_logits_ith(ctx, idx);
         GGML_ASSERT(logits != nullptr);
-        gsmpl->set_logits_topk(logits, llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx))), gsmpl->topk_fast);
+        gsmpl->set_logits_topk(logits, llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx))), topk_fast);
         llama_sampler_apply(chain, &cur_p);
-        return cur_p.data[cur_p.selected].id;
+        return finish_lz(cur_p.data[cur_p.selected].id);
     }
 
     gsmpl->set_logits(ctx, idx);
