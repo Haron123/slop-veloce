@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "ggml-backend.h"
 
 #include "llama-impl.h"
 #include "llama-io.h"
@@ -1905,6 +1906,50 @@ void llama_kv_cache::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * u
                     }
                 }
             };
+            // a cache of one sequence in position order (cell j holds position j, the cells after
+            // the last one empty) makes every row two or three runs; registered as an input pattern, the device writes
+            // them (no host fill, no upload). GGML_INPUT_PATTERN_CHECK=1 also fills, and the scheduler compares (LLAMA_INPUT_PATTERNS=0: off)
+            static const bool pat_env   = [] { const char * e = getenv("LLAMA_INPUT_PATTERNS"); return !e || atoi(e) != 0; }();
+            static const bool pat_check = [] { const char * e = getenv("GGML_INPUT_PATTERN_CHECK"); return e && atoi(e) != 0; }();
+            if (pat_env && n_tokens <= GGML_BACKEND_PATTERN_MAX_ROWS && (dst->type == GGML_TYPE_F16 || dst->type == GGML_TYPE_F32)) {
+                const llama_pos pmax = cp->seq_pos_max(seq_id);
+                bool contig = pmax >= 0 && pmax < n_kv;
+                const int32_t * P32s = (const int32_t *) P;
+                int bad = 0;
+                for (int64_t j = 0; contig && j < n_kv; ++j) {
+                    bad |= P32s[j] != (j <= pmax ? (int32_t) j : -1);
+                }
+                contig = contig && bad == 0;
+                if (contig) {
+                    ggml_backend_input_pattern pt = {};
+                    const bool f16 = dst->type == GGML_TYPE_F16;
+                    pt.elem  = f16 ? 2 : 4;
+                    pt.nrows = (int32_t) n_tokens;
+                    pt.ne0   = n_kv;
+                    const int64_t keep_bits = f16 ? 0x0000 : 0x00000000;
+                    const int64_t drop_bits = f16 ? 0xFC00 : 0xFF800000;
+                    for (uint32_t i = 0; i < n_tokens; ++i) {
+                        const int64_t p1 = ubatch->pos[i];
+                        // keep j in [lo, hi): j <= p1 (and p1 - j < win); the token's own cell j = p1 by the 2D test
+                        int64_t lo = win == UINT32_MAX ? 0 : std::max<int64_t>(0, p1 - (int64_t) win + 1);
+                        int64_t hi = std::min<int64_t>(p1 + 1, n_kv);
+                        if (is_2d && p1 >= 0 && p1 < n_kv &&
+                                cp->ext_get(p1).is_2d_gt(ubatch->pos[i + n_tokens*2], ubatch->pos[i + n_tokens])) {
+                            hi = std::min<int64_t>(hi, p1);
+                        }
+                        hi = std::max<int64_t>(hi, lo);
+                        int ns = 0;
+                        if (lo > 0) { pt.end[i][ns] = lo; pt.add[i][ns] = drop_bits; ns++; }
+                        if (hi > lo) { pt.end[i][ns] = hi; pt.add[i][ns] = keep_bits; ns++; }
+                        if (n_kv > hi) { pt.end[i][ns] = n_kv; pt.add[i][ns] = drop_bits; ns++; }
+                        pt.nseg[i] = ns;
+                    }
+                    ggml_backend_input_pattern_set(dst, &pt);
+                    if (!pat_check) {
+                        return;
+                    }
+                }
+            }
             if (mask_vec) {
                 if (dst->type == GGML_TYPE_F16) {
                     const ggml_fp16_t k16 = llama_cast<ggml_fp16_t>(0.0f), d16 = llama_cast<ggml_fp16_t>(-INFINITY);

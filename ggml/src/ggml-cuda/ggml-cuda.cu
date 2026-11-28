@@ -9962,6 +9962,38 @@ __global__ void ggml_cuda_blob_scatter(const struct ggml_backend_blob_entry * pl
     // the block -> entry map follows the n_entries_max plan entries
     const int ei = ((const uint8_t *) (plan + n_entries_max))[blockIdx.x];
     const struct ggml_backend_blob_entry & e = plan[ei];
+    if (e.kind == 1) {
+        // a generated input (ggml_backend_input_pattern at src[0], pinned): this block's element range, the pattern in LDS
+        __shared__ ggml_backend_input_pattern sp;
+        for (int i = threadIdx.x; i < (int) (sizeof(sp)/4); i += blockDim.x) {
+            ((uint32_t *) &sp)[i] = ((const uint32_t *) (uintptr_t) e.src[0])[i];
+        }
+        __syncthreads();
+        const int64_t total = (int64_t) sp.nrows*sp.ne0;
+        const int64_t per   = (total + e.nblk - 1) / e.nblk;
+        const int64_t i0    = (int64_t) (blockIdx.x - e.blk0) * per;
+        const int64_t i1    = i0 + per < total ? i0 + per : total;
+        char * dst = (char *) e.dst[lane];
+        int     r = (int) ((i0 + threadIdx.x) / sp.ne0); // one division; then stepped
+        int64_t c = i0 + threadIdx.x - (int64_t) r*sp.ne0;
+        for (int64_t i = i0 + threadIdx.x; i < i1; i += blockDim.x, c += blockDim.x) {
+            while (c >= sp.ne0) {
+                c -= sp.ne0;
+                r++;
+            }
+            int sg = 0;
+            while (sg + 1 < sp.nseg[r] && c >= sp.end[r][sg]) {
+                ++sg;
+            }
+            const uint32_t v = (uint32_t) ((c*sp.mul[r][sg] + sp.add[r][sg]) >> sp.shift[r][sg]);
+            if (sp.elem == 2) {
+                ((uint16_t *) dst)[i] = (uint16_t) v;
+            } else {
+                ((uint32_t *) dst)[i] = v;
+            }
+        }
+        return;
+    }
     const uint64_t row = e.row[lane];
     if (row == 0) {
         return;

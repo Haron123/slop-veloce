@@ -1402,6 +1402,8 @@ void llm_graph_result::reset() {
 }
 
 void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
+    // input patterns (ggml_backend_input_pattern_set) are registered per compute: none left from a step that did not compute
+    ggml_backend_input_pattern_set(nullptr, nullptr);
     // LLAMA_INPUT_TIMING=N (debug): host time per input class for N-token ubatches, printed every 64 calls
     static const int timing_nt = [] { const char * e = getenv("LLAMA_INPUT_TIMING"); return e ? atoi(e) : 0; }(); // tokens per ubatch (1 = the old =1)
     const bool timing = timing_nt > 0;

@@ -336,6 +336,28 @@ extern "C" {
     GGML_API void                 ggml_backend_sched_set_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node, ggml_backend_t backend);
     GGML_API ggml_backend_t       ggml_backend_sched_get_tensor_backend(ggml_backend_sched_t sched, struct ggml_tensor * node);
 
+    // A host input tensor described by runs instead of bytes: row r (of nrows, ne0 elements each) is nseg[r] segments, segment
+    // s covering columns [end[r][s-1], end[r][s]) (end[r][-1] = 0) with element value ((col*mul + add) >> shift) truncated to
+    // elem bytes (constants: mul 0, add = the element's bits). Registered by the code that would fill the tensor
+    // (ggml_backend_input_pattern_set); the scheduler then lets a backend generate it on the device (stage_host_pattern) or
+    // writes the bytes into tensor->data itself before the usual upload. Registrations are cleared after each graph compute.
+    #define GGML_BACKEND_PATTERN_MAX_ROWS 8
+    #define GGML_BACKEND_PATTERN_MAX_SEGS 4
+    struct ggml_backend_input_pattern {
+        int32_t elem;  // bytes per element: 2 or 4
+        int32_t nrows;
+        int64_t ne0;
+        int32_t nseg [GGML_BACKEND_PATTERN_MAX_ROWS];
+        int64_t end  [GGML_BACKEND_PATTERN_MAX_ROWS][GGML_BACKEND_PATTERN_MAX_SEGS];
+        int64_t mul  [GGML_BACKEND_PATTERN_MAX_ROWS][GGML_BACKEND_PATTERN_MAX_SEGS];
+        int64_t add  [GGML_BACKEND_PATTERN_MAX_ROWS][GGML_BACKEND_PATTERN_MAX_SEGS];
+        int32_t shift[GGML_BACKEND_PATTERN_MAX_ROWS][GGML_BACKEND_PATTERN_MAX_SEGS];
+    };
+    // pattern NULL: drop the tensor's registration (the caller filled tensor->data); tensor NULL: drop all
+    GGML_API void ggml_backend_input_pattern_set(const struct ggml_tensor * tensor, const struct ggml_backend_input_pattern * pattern);
+    // the bytes of a pattern (tensor->data or any buffer of ggml_nbytes(tensor))
+    GGML_API void ggml_backend_input_pattern_fill(void * data, const struct ggml_backend_input_pattern * pattern);
+
     // Split graph without allocating it
     GGML_API void                 ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph);
 

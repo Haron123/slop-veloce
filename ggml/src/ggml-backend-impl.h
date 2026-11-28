@@ -129,6 +129,8 @@ extern "C" {
         uint64_t src_stride;  // bytes between source rows (within the full input)
         uint32_t blk0;        // first scatter block of the entry (the plan is followed by a uint8 block -> entry map)
         uint32_t nblk;        // scatter blocks of the entry (its bytes split in equal element ranges)
+        uint32_t kind;        // 0: copy from src; 1: generate from the ggml_backend_input_pattern at src[0] (absolute)
+        uint32_t pad_;
     };
     #define GGML_BACKEND_BLOB_MAX_BLOCKS  512
     #define GGML_BACKEND_BLOB_MAX_ENTRIES 64  // plan entries before the block map
@@ -172,6 +174,10 @@ extern "C" {
 
         // (optional) sort/optimize the nodes in the graph
         void                      (*graph_optimize)    (ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
+
+        // (optional) a host input given as a pattern (ggml_backend_input_pattern_set): generate it on the device like a staged
+        // input; false: not supported here (the scheduler writes the bytes and uploads them as usual)
+        bool (*stage_host_pattern)(ggml_backend_t backend, struct ggml_tensor * tensor, const struct ggml_backend_input_pattern * pattern);
     };
 
     struct ggml_backend {

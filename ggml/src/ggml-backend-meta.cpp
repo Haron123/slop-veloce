@@ -2268,6 +2268,9 @@ struct ggml_backend_meta_context {
     struct blob_inputs {
         static constexpr int RING     = 8;  // matches the scheduler staging ring (host graphs in flight)
         static constexpr int ENTRIES = GGML_BACKEND_BLOB_MAX_ENTRIES;
+        static constexpr int PATTERNS = 8; // input patterns per step (copies after the block map)
+        static constexpr size_t PAT_OFF = GGML_PAD(ENTRIES*sizeof(struct ggml_backend_blob_entry) + GGML_BACKEND_BLOB_MAX_BLOCKS, 64);
+        static constexpr size_t PLAN_BYTES = PAT_OFF + PATTERNS*sizeof(struct ggml_backend_input_pattern);
         struct slot {
             ggml_backend_buffer_ptr    blob;  // pinned: bytes of all staged inputs of one step
             ggml_backend_buffer_ptr    plan;  // pinned: ggml_backend_blob_entry[ENTRIES]
@@ -2276,6 +2279,7 @@ struct ggml_backend_meta_context {
             size_t                     used       = 0;
             bool                       armed      = false;
             bool                       direct     = false; // the plan holds absolute source addresses (no blob)
+            int                        n_patterns = 0;
         } slots[RING];
         size_t seq = 0;  // slot = seq % RING for the step in progress
     } blob;
@@ -2548,7 +2552,7 @@ static bool ggml_backend_meta_stage_host_input(ggml_backend_t backend, ggml_tens
         if (!slot.plan) {
             ggml_backend_dev_t dev = ggml_backend_get_device(ggml_backend_meta_simple_backend(backend, 0));
             slot.plan.reset(ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(dev),
-                            meta_blob_t::ENTRIES * sizeof(struct ggml_backend_blob_entry) + GGML_BACKEND_BLOB_MAX_BLOCKS));
+                            meta_blob_t::PLAN_BYTES));
         }
         struct ggml_backend_blob_entry * plan = (struct ggml_backend_blob_entry *) ggml_backend_buffer_get_base(slot.plan.get());
         struct ggml_backend_blob_entry & e = plan[slot.n_entries];
@@ -2559,6 +2563,7 @@ static bool ggml_backend_meta_stage_host_input(ggml_backend_t backend, ggml_tens
         }
         e.rows = rows;
         e.src_stride = stride;
+        e.kind = 0;
         slot.direct = true;
         slot.n_entries++;
         return true;
@@ -2589,7 +2594,7 @@ static bool ggml_backend_meta_stage_host_input(ggml_backend_t backend, ggml_tens
     if (!slot.plan) {
         ggml_backend_dev_t dev = ggml_backend_get_device(ggml_backend_meta_simple_backend(backend, 0));
         slot.plan.reset(ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(dev),
-                        meta_blob_t::ENTRIES * sizeof(struct ggml_backend_blob_entry) + GGML_BACKEND_BLOB_MAX_BLOCKS));
+                        meta_blob_t::PLAN_BYTES));
     }
     {
         static const bool dbg = [] { const char * e = getenv("GGML_META_BLOB_DEBUG"); return e && atoi(e) != 0; }();
@@ -2602,6 +2607,7 @@ static bool ggml_backend_meta_stage_host_input(ggml_backend_t backend, ggml_tens
         }
         e.rows = rows;
         e.src_stride = stride;
+        e.kind = 0;
         if (dbg) {
             fprintf(stderr, "blob stage '%s' size %zu axis %d rows %llu stride %llu dst %p %p row %llu %llu n %d\n",
                 tensor->name, size, (int) split_state.axis, (unsigned long long) rows, (unsigned long long) stride,
@@ -2610,6 +2616,68 @@ static bool ggml_backend_meta_stage_host_input(ggml_backend_t backend, ggml_tens
     }
     memcpy((char *) ggml_backend_buffer_get_base(slot.blob.get()) + slot.used, data, size);
     slot.used += need;
+    slot.n_entries++;
+    return true;
+}
+
+// a mirrored host input given as a pattern (ggml_backend_input_pattern_set): a plan entry that the scatter kernel fills by
+// generating the values on each GPU (direct mode only: the pattern copy lives in the pinned plan buffer)
+static bool ggml_backend_meta_stage_host_pattern_impl(ggml_backend_t backend, ggml_tensor * tensor, const struct ggml_backend_input_pattern * pat);
+static bool ggml_backend_meta_stage_host_pattern(ggml_backend_t backend, ggml_tensor * tensor, const struct ggml_backend_input_pattern * pat) {
+    const bool ok = ggml_backend_meta_stage_host_pattern_impl(backend, tensor, pat);
+    // GGML_INPUT_PATTERN_DBG=N: the first N decisions
+    static int dbg = [] { const char * e = getenv("GGML_INPUT_PATTERN_DBG"); return e ? atoi(e) : 0; }();
+    if (dbg > 0) {
+        dbg--;
+        fprintf(stderr, "meta pattern %s: %s (%d rows x %lld, %zu bytes)\n", tensor->name, ok ? "generated" : "host",
+            pat->nrows, (long long) pat->ne0, ggml_nbytes(tensor));
+    }
+    return ok;
+}
+static bool ggml_backend_meta_stage_host_pattern_impl(ggml_backend_t backend, ggml_tensor * tensor, const struct ggml_backend_input_pattern * pat) {
+    ggml_backend_meta_context * ctx = (ggml_backend_meta_context *) backend->context;
+    static const bool on     = [] { const char * e = getenv("GGML_META_BLOB_INPUTS"); return !e || atoi(e) != 0; }();
+    static const bool direct = [] { const char * e = getenv("GGML_META_BLOB_DIRECT"); return !e || atoi(e) != 0; }();
+    if (!on || !direct || ctx->comm_stage_inputs == nullptr || ctx->comm_ctx == nullptr ||
+            ggml_backend_meta_n_backends(backend) != 2 || !ggml_backend_meta_async_copy_ok(tensor, 0)) {
+        return false;
+    }
+    if ((pat->elem != 2 && pat->elem != 4) || pat->nrows < 1 || pat->nrows > GGML_BACKEND_PATTERN_MAX_ROWS ||
+            (int64_t) pat->nrows*pat->ne0*pat->elem != (int64_t) ggml_nbytes(tensor)) {
+        return false;
+    }
+    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+    if (split_state.axis != GGML_BACKEND_SPLIT_AXIS_MIRRORED) {
+        return false;
+    }
+    auto & B = ctx->blob;
+    auto & slot = B.slots[B.seq % meta_blob_t::RING];
+    if (slot.n_entries >= meta_blob_t::ENTRIES || slot.n_patterns >= meta_blob_t::PATTERNS) {
+        return false;
+    }
+    if (slot.n_entries == 0 && slot.armed) {
+        for (size_t j = 0; j < 2; j++) {
+            ggml_backend_meta_wait_backend_event(ggml_backend_meta_simple_backend(backend, j), slot.done[j]);
+        }
+    }
+    if (!slot.plan) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(ggml_backend_meta_simple_backend(backend, 0));
+        slot.plan.reset(ggml_backend_buft_alloc_buffer(ggml_backend_dev_host_buffer_type(dev), meta_blob_t::PLAN_BYTES));
+    }
+    char * base = (char *) ggml_backend_buffer_get_base(slot.plan.get());
+    struct ggml_backend_input_pattern * pc = (struct ggml_backend_input_pattern *) (base + meta_blob_t::PAT_OFF) + slot.n_patterns;
+    *pc = *pat;
+    struct ggml_backend_blob_entry & e = ((struct ggml_backend_blob_entry *) base)[slot.n_entries];
+    for (size_t j = 0; j < 2; j++) {
+        e.dst[j] = (char *) ggml_backend_meta_buffer_simple_tensor(tensor, j)->data;
+        e.src[j] = (uint64_t) (uintptr_t) pc;
+        e.row[j] = ggml_nbytes(tensor);
+    }
+    e.rows = 1;
+    e.src_stride = ggml_nbytes(tensor);
+    e.kind = 1;
+    slot.direct = true;
+    slot.n_patterns++;
     slot.n_entries++;
     return true;
 }
@@ -2660,6 +2728,7 @@ static void ggml_backend_meta_flush_blob(ggml_backend_t backend) {
     slot.n_entries = 0;
     slot.used = 0;
     slot.direct = false;
+    slot.n_patterns = 0;
     B.seq++;
 }
 
@@ -3449,6 +3518,7 @@ static const ggml_backend_i ggml_backend_meta_i = {
     /* .event_record            = */ ggml_backend_meta_event_record,
     /* .event_wait              = */ ggml_backend_meta_event_wait,
     /* .graph_optimize          = */ nullptr,
+    /* .stage_host_pattern      = */ ggml_backend_meta_stage_host_pattern,
 };
 
 bool ggml_backend_is_meta(ggml_backend_t backend) {

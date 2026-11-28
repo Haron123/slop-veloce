@@ -880,6 +880,31 @@ void llama_memory_hybrid_idx::set_input_qsa(
         const bool     have_dead = n_bid < n_blocks;
         const int32_t  dead_bid  = have_dead ? n_bid : n_blocks - 1;
 
+        // one sequence in position order (cell j holds position j, the cells after the last empty)
+        // with the pooled-key cache: the cell -> block map (j/r, then the spare block), the block reps (r*b + r - 1, then 0)
+        // and the block bias (0 / 1e9 / -inf runs) are registered as input patterns instead of written (the device makes
+        // them; GGML_INPUT_PATTERN_CHECK=1 writes them too and the scheduler compares; LLAMA_INPUT_PATTERNS=0: off)
+        static const bool pat_env   = [] { const char * e = getenv("LLAMA_INPUT_PATTERNS"); return !e || atoi(e) != 0; }();
+        static const bool pat_check = [] { const char * e = getenv("GGML_INPUT_PATTERN_CHECK"); return e && atoi(e) != 0; }();
+        bool pat = false;
+        static const bool bias_fill_env = [] { const char * e = getenv("LLAMA_QSA_BIAS_FILL"); return !e || atoi(e) != 0; }();
+        if (pat_env && bias_fill_env && flat && kcache && blk_bias && n_ns == 1 && n_tps <= GGML_BACKEND_PATTERN_MAX_ROWS &&
+                !ranked && (r & (r - 1)) == 0 && n_seq_present == 1) {
+            bool one_seq = true;
+            for (int64_t ii = 0; ii < n_tps; ++ii) {
+                one_seq = one_seq && ubatch->n_seq_id[ii] == 1 && ubatch->seq_id[ii][0] == seq_present;
+            }
+            const llama_pos pmax = cells.seq_pos_max(seq_present);
+            bool contig = one_seq && pmax >= 0 && pmax < n_kv && (int64_t) n_bid == (int64_t) (pmax + 1)/r;
+            const llama_pos * P = cells.pos_data();
+            int bad = 0;
+            for (int64_t j = 0; contig && j < n_kv; ++j) {
+                bad |= P[j] != (j <= pmax ? (llama_pos) j : (llama_pos) -1);
+            }
+            pat = contig && bad == 0;
+        }
+        const bool pat_skip = pat && !pat_check; // the pattern replaces the writes
+
         int32_t       * blk_of_p = inc ? st.blk_of.data() : blk_of.data();
         const int32_t * fbid     = inc ? st.bid.data() : flat ? flat_bid.data() : nullptr;
         const int32_t * cgrp     = cell_grp.data();
@@ -887,7 +912,7 @@ void llama_memory_hybrid_idx::set_input_qsa(
         // incremental + kcache scratch (fast_scratch): the members and last members are read in place below
         const bool inc_inplace = inc && fast_scratch && kcache && !dst_blk_cells;
         if (inc) {
-            for (int64_t j = 0; j < n_kv; ++j) {
+            for (int64_t j = 0; j < (pat_skip ? 0 : n_kv); ++j) {
                 cur_cell_blk[j] = blk_of_p[j] < 0 ? dead_bid : blk_of_p[j];
             }
 
@@ -933,7 +958,9 @@ void llama_memory_hybrid_idx::set_input_qsa(
                 }
             }
 
-            cur_cell_blk[j] = blk_of_p[j] < 0 ? dead_bid : blk_of_p[j];
+            if (!pat_skip) {
+                cur_cell_blk[j] = blk_of_p[j] < 0 ? dead_bid : blk_of_p[j];
+            }
         }
 
         if (inc_use && !inc) {
@@ -1021,11 +1048,12 @@ void llama_memory_hybrid_idx::set_input_qsa(
             // every complete block reads its own key, whether or not this ubatch rewrites it
             // rows past the complete blocks are never written below, and get_rows does not bound
             // check, so clear the whole row: the bias keeps those rows unselectable
-            std::fill(cur_pool_reps, cur_pool_reps + n_blocks, 0);
-
             const int32_t * memb_k = st.members.data();
-            for (int32_t b = 0; b < n_bid; ++b) {
-                cur_pool_reps[b] = inc_inplace ? memb_k[(int64_t) bidx[b] + r - 1] : bid_last[b];
+            if (!pat_skip) {
+                std::fill(cur_pool_reps, cur_pool_reps + n_blocks, 0);
+                for (int32_t b = 0; b < n_bid; ++b) {
+                    cur_pool_reps[b] = inc_inplace ? memb_k[(int64_t) bidx[b] + r - 1] : bid_last[b];
+                }
             }
 
             int64_t n_new = 0;
@@ -1055,7 +1083,9 @@ void llama_memory_hybrid_idx::set_input_qsa(
             if (have_dead) {
                 GGML_ASSERT(n_new < n_new_max && "qsa k-pool: no room for the spare pool");
 
-                cur_pool_reps[dead_bid] = 0;
+                if (!pat_skip) {
+                    cur_pool_reps[dead_bid] = 0;
+                }
 
                 emit_spare(n_new++);
             }
@@ -1067,6 +1097,7 @@ void llama_memory_hybrid_idx::set_input_qsa(
             GGML_ASSERT(n_new <= n_new_max);
         }
 
+        ggml_backend_input_pattern pat_bias = {};
         for (int64_t ii = 0; ii < n_tps; ++ii) {
             const int64_t      i      = s*n_tps + ii;
             const llama_seq_id seq_id = ubatch->seq_id[i][0];
@@ -1111,6 +1142,23 @@ void llama_memory_hybrid_idx::set_input_qsa(
                 if (bias_fill && flat && n_seq_present == 1 && seq_present == seq_id) {
                     const int32_t * bt = std::lower_bound(bidx, bidx + n_bid, (int32_t) std::min<int64_t>(tail_start, INT32_MAX));
                     const int64_t   b_tail = bt - bidx;
+                    if (pat) {
+                        // row ii: 0 below b_tail, 1e9 up to n_bid (and the spare block), -inf after
+                        const int64_t z = 0, big = 0x4E6E6B28, ninf = 0xFF800000; // 0.0f, 1e9f, -inf bits
+                        int ns = 0;
+                        if (have_dead) {
+                            if (b_tail > 0)            { pat_bias.end[ii][ns] = b_tail;    pat_bias.add[ii][ns] = z;    ns++; }
+                            if (n_bid + 1 > b_tail)    { pat_bias.end[ii][ns] = n_bid + 1; pat_bias.add[ii][ns] = big;  ns++; }
+                            if (n_blocks > n_bid + 1)  { pat_bias.end[ii][ns] = n_blocks;  pat_bias.add[ii][ns] = ninf; ns++; }
+                        } else {
+                            if (b_tail > 0)            { pat_bias.end[ii][ns] = b_tail;    pat_bias.add[ii][ns] = z;    ns++; }
+                            if (n_blocks > b_tail)     { pat_bias.end[ii][ns] = n_blocks;  pat_bias.add[ii][ns] = big;  ns++; }
+                        }
+                        pat_bias.nseg[ii] = ns;
+                        if (pat_skip) {
+                            continue;
+                        }
+                    }
                     std::fill(cur_blk_bias,          cur_blk_bias + b_tail,   0.0f);
                     std::fill(cur_blk_bias + b_tail, cur_blk_bias + n_bid,    1e9f);
                     std::fill(cur_blk_bias + n_bid,  cur_blk_bias + n_blocks, -INFINITY);
@@ -1156,6 +1204,28 @@ void llama_memory_hybrid_idx::set_input_qsa(
 
                 cur_bias[j] = v;
             }
+        }
+
+        if (pat) {
+            int shift = 0;
+            while ((1ll << shift) < r) {
+                shift++;
+            }
+            // cell -> block: j/r over the full blocks, the spare block after
+            ggml_backend_input_pattern pc = {};
+            pc.elem = 4; pc.nrows = 1; pc.ne0 = n_kv; pc.nseg[0] = 0;
+            if (n_bid > 0) { pc.end[0][0] = (int64_t) n_bid*r; pc.mul[0][0] = 1; pc.shift[0][0] = shift; pc.nseg[0]++; }
+            if (n_kv > (int64_t) n_bid*r) { pc.end[0][pc.nseg[0]] = n_kv; pc.add[0][pc.nseg[0]] = dead_bid; pc.nseg[0]++; }
+            ggml_backend_input_pattern_set(cell_blk, &pc);
+            // block reps: the last cell of each full block, 0 after
+            ggml_backend_input_pattern pr = {};
+            pr.elem = 4; pr.nrows = 1; pr.ne0 = n_blocks; pr.nseg[0] = 0;
+            if (n_bid > 0) { pr.end[0][0] = n_bid; pr.mul[0][0] = r; pr.add[0][0] = r - 1; pr.nseg[0]++; }
+            if (n_blocks > n_bid) { pr.end[0][pr.nseg[0]] = n_blocks; pr.add[0][pr.nseg[0]] = 0; pr.nseg[0]++; }
+            ggml_backend_input_pattern_set(pool_reps, &pr);
+            // block bias rows
+            pat_bias.elem = 4; pat_bias.nrows = (int32_t) n_tps; pat_bias.ne0 = n_blocks;
+            ggml_backend_input_pattern_set(bias, &pat_bias);
         }
     }
 }
