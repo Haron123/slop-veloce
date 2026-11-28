@@ -3931,9 +3931,18 @@ private:
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
             bool ok = true;
+            const int64_t tsp0 = g_srv_t.on ? ggml_time_us() : 0;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch_view);
             });
+            if (g_srv_t.on) {
+                static int64_t t_sp = 0, n_sp = 0;
+                const int64_t dsp = ggml_time_us() - tsp0;
+                t_sp += dsp > 5000 ? 0 : dsp; n_sp += dsp > 5000 ? 0 : 1;
+                if (dsp <= 5000 && n_sp % 100 == 0) {
+                    fprintf(stderr, "server loop timing:   speculative process (post-decode) %.3f ms\n", t_sp/1e3/n_sp);
+                }
+            }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
