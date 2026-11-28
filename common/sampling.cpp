@@ -1030,6 +1030,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rs(struct common_sam
 
 static bool spec_stats_on() { static const bool on = getenv("LLAMA_SPEC_STATS") != nullptr; return on; }
 struct spec_q_entry { int n = 0; int32_t ids[16]; float lg[16]; };
+static float spec_tr_min_p = 0.05f, spec_tr_top_p = 0.95f;
 static spec_q_entry g_spec_q[8];
 void common_spec_stats_set_q(int pos, const int32_t * ids, const float * logits, int n) {
     if (!spec_stats_on() || pos < 0 || pos >= 8) {
@@ -1040,7 +1041,7 @@ void common_spec_stats_set_q(int pos, const int32_t * ids, const float * logits,
     for (int k = 0; k < n; ++k) { g_spec_q[pos].ids[k] = ids[k]; g_spec_q[pos].lg[k] = logits[k]; }
 }
 static void spec_stats_add(const llama_token_data_array & cur_p, int pos, llama_token draft_tok, float temp) {
-    static double s_greedy = 0, s_rs[3] = {0, 0, 0}; static long n = 0;
+    static double s_greedy = 0, s_rs[3] = {0, 0, 0}, s_tr = 0; static long n = 0;
     const spec_q_entry & q = g_spec_q[pos];
     if (q.n == 0) {
         return;
@@ -1068,10 +1069,30 @@ static void spec_stats_add(const llama_token_data_array & cur_p, int pos, llama_
         }
         s_rs[v] += acc;
     }
+    {
+        // q at T truncated like the target chain: min-p (relative to its max) and top-p over its own distribution
+        const float td = std::max(temp, 1e-3f);
+        double qv[16]; double z = 0;
+        for (int k = 0; k < q.n; ++k) { qv[k] = exp((q.lg[k] - q.lg[0])/td); z += qv[k]; }
+        int keep = q.n; double cum = 0;
+        for (int k = 0; k < q.n; ++k) {
+            if (qv[k]/qv[0] < spec_tr_min_p) { keep = k; break; }
+            cum += qv[k]/z;
+            if (cum >= spec_tr_top_p) { keep = k + 1; break; }
+        }
+        double z2 = 0; for (int k = 0; k < keep; ++k) z2 += qv[k];
+        double acc = 0;
+        for (int k = 0; k < keep; ++k) {
+            double pk = 0;
+            for (size_t i = 0; i < cur_p.size; ++i) { if (cur_p.data[i].id == q.ids[k]) { pk = cur_p.data[i].p; break; } }
+            acc += std::min(pk, qv[k]/z2);
+        }
+        s_tr += acc;
+    }
     n++;
     if (n % 500 == 0) {
-        fprintf(stderr, "spec stats: %ld positions: greedy draft accept %.3f, rejection sampling %.3f (Td = T) %.3f (0.7 T) %.3f (1.3 T)\n",
-                n, s_greedy/n, s_rs[0]/n, s_rs[1]/n, s_rs[2]/n);
+        fprintf(stderr, "spec stats: %ld positions: greedy draft accept %.3f, rejection sampling %.3f (Td = T) %.3f (0.7 T) %.3f (1.3 T) %.3f (q truncated)\n",
+                n, s_greedy/n, s_rs[0]/n, s_rs[1]/n, s_rs[2]/n, s_tr/n);
     }
 }
 
@@ -1085,6 +1106,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     for (; i < draft.size(); i++) {
         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
         if (spec_stats_on() && gsmpl->cur_p.size > 1) {
+            spec_tr_min_p = gsmpl->params.min_p; spec_tr_top_p = gsmpl->params.top_p;
             spec_stats_add(gsmpl->cur_p, (int) i, draft[i], gsmpl->params.temp);
         }
 
