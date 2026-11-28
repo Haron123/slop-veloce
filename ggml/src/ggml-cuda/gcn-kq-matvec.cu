@@ -268,10 +268,30 @@ static __global__ void gcn_kq_mv(const char * __restrict__ W, const block_q8_1 *
     // / 0 of it for q4_K+q5_K / q6_K / iq4_xs): the 8 lanes of a ds_read_b128 pass read units 16k + {0,1,4,5,8,9,12,13}
     // (q4_K/q5_K), {0..3, 8..11} (q6_K), {0,2,..,14} (iq4_xs), i.e. 2 per bank group; swizzled, one each
     constexpr int SWZ = type == GGML_TYPE_Q6_K ? 4 : type == GGML_TYPE_IQ4_XS ? 1 : 2;
-    const int swzx = swz ? SWZ : 0;
+    const int swzx = (swz & 1) ? SWZ : 0;
     const auto su = [swzx](const int u) { return u ^ (((u >> 3) & 1)*swzx); };
     extern __shared__ int4 kqmv_lds[];
     const int nyb = K / QK8_1;
+    const int sub0 = threadIdx.x % LPR;
+    const int nit0 = (K / QK_K)*8;
+    // GGML_CUDA_KQMV_EARLY (q6_K / iq4_xs, default on): the first row group's first PF items are requested before the
+    // activation staging and its barrier, so the weight stream starts at once (the same items, the same arithmetic)
+    constexpr bool EARLY_T = type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ4_XS;
+    constexpr int PF0 = KQMV_PF;
+    kqmv_raw early[EARLY_T ? PF0 : 1];
+    const int row_e = (blockIdx.x*RG)*(256/LPR) + threadIdx.x / LPR;
+    const bool early_on = EARLY_T && (swz & 2) && row_e < M;
+    if constexpr (EARLY_T) {
+        if (early_on) {
+#pragma unroll
+            for (int p = 0; p < PF0; ++p) {
+                const int it = sub0 + p*LPR;
+                if (it < nit0) {
+                    kqmv_load<type>(W + (int64_t) row_e*w_stride, it, early[p]);
+                }
+            }
+        }
+    }
     int8_t * yq   = (int8_t *) kqmv_lds;      // NT x K int8
     float  * yd   = (float *) (yq + NT*K);    // NT x K/32 q8_1 scales
     float  * ysum = (float *) (yd + NT*nyb);  // NT x K/16 run sums (int sums, exact as float: one conversion here, not per use)
@@ -340,12 +360,19 @@ static __global__ void gcn_kq_mv(const char * __restrict__ W, const block_q8_1 *
             // order as the plain loop, so the same sums)
             constexpr int PF = KQMV_PF;
             kqmv_raw cur[PF];
+            if (g == 0 && early_on) {
+#pragma unroll
+                for (int p = 0; p < PF; ++p) {
+                    cur[p] = early[p];
+                }
+            } else {
 #pragma unroll
             for (int p = 0; p < PF; ++p) {
                 const int it = sub + p*LPR;
                 if (it < nit) {
                     kqmv_load<type>(wr, it, cur[p]);
                 }
+            }
             }
 #pragma unroll 1
             for (int it0 = sub; it0 < nit; it0 += PF*LPR) {
@@ -854,7 +881,8 @@ void ggml_cuda_gcn_kq_matvec(ggml_backend_cuda_context & ctx, const ggml_tensor 
         return;
     }
     // GGML_CUDA_GCN_KQ_MV_SWZ (default 1): XOR swizzle of the LDS activation units (bank conflicts, see gcn_kq_mv)
-    static const int kqmv_swz = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MV_SWZ"); return e ? atoi(e) : 1; }();
+    static const int kqmv_swz = [] { const char * e = getenv("GGML_CUDA_GCN_KQ_MV_SWZ"); return e ? atoi(e) : 1; }() |
+        ([] { const char * e = getenv("GGML_CUDA_KQMV_EARLY"); return !e || atoi(e) != 0; }() ? 2 : 0);
     const int nit = (int) (K / QK_K)*8;
     // lanes per row: about 8 items per lane (one item = 32 values)
     const int lpr = lpr_env ? lpr_env : nit >= 512 ? 64 : nit >= 256 ? 32 : nit >= 96 ? 16 : 8;
