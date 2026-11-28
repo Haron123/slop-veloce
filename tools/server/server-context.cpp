@@ -2456,6 +2456,8 @@ private:
         // (LLAMA_CKPT_SYNC=1 restores the blocking read)
         static const bool ckpt_sync = [] { const char * e = getenv("LLAMA_CKPT_SYNC"); return e && atoi(e) != 0; }();
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY | (ckpt_sync ? 0 : LLAMA_STATE_SEQ_FLAGS_ASYNC));
+        // (the draft's saved state can end before the target's: its prompt catch-ups are deferred to overlap the target's
+        // prefill; a draft whose memory supports partial removal is therefore not restored from it, see the restore)
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
@@ -3490,12 +3492,23 @@ private:
                                     if (!do_reset) {
                                         // restore the context checkpoint
                                         it->load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                                        it->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                                        // a draft whose memory takes partial removal (the MTP head's KV cache) keeps its own memory, cut
+                                        // at the target's restart below: the checkpoint's copy can end positions before the target's
+                                        // (deferred prompt catch-ups) and the gap then wiped the head's whole memory on every agent
+                                        // turn ("MTP memory ... clearing it"). LLAMA_CKPT_DFT_KEEP=0: restore it as before
+                                        static const bool dft_keep = [] { const char * e = getenv("LLAMA_CKPT_DFT_KEEP"); return !e || atoi(e) != 0; }();
+                                        const bool keep_dft = dft_keep && ctx_dft != nullptr && ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART;
+                                        if (!keep_dft) {
+                                            it->load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                                        }
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, it->data_spec);
 
                                         pos_next = std::min(pos_next, std::max(it->pos_min + 1, it->pos_max));
                                         n_past   = std::min(slot.prompt.tokens.size_up_to_pos(pos_next), (size_t) it->n_tokens);
+                                        if (keep_dft) {
+                                            llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, pos_next, -1);
+                                        }
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", it->pos_min, it->pos_max, it->n_tokens, n_past, (float) it->size() / 1024 / 1024);
                                     }
 

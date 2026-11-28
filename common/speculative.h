@@ -90,6 +90,9 @@ void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, co
 // process the batch and update the internal state of the speculative context
 bool common_speculative_process(common_speculative * spec, const llama_batch & batch);
 
+// run the catch-up work an implementation held back (before the draft's state is saved, e.g. into a context checkpoint)
+bool common_speculative_flush(common_speculative * spec);
+
 // the prompt of seq_id ends at position n_prompt (exclusive): a drafter with an attention window may skip prompt batches
 // that no later draft can attend (MTP with LLAMA_MTP_SWA)
 void common_speculative_set_prompt_end(common_speculative * spec, llama_seq_id seq_id, llama_pos n_prompt);

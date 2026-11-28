@@ -171,6 +171,9 @@ struct common_speculative_impl {
 
     virtual bool process(const llama_batch & batch) = 0;
 
+    // run any catch-up work held back for later (so the draft's memory covers everything processed so far)
+    virtual bool flush() { return true; }
+
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
@@ -1950,6 +1953,24 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
 
         // flush the deferred chunks in order, then this one
+        if (!process_deferred()) {
+            return false;
+        }
+        const float * h = llama_get_embeddings_nextn_back(ctx_tgt, 0);
+        if (h == nullptr) {
+            // no target rows for this batch: zero rows keep the head's memory contiguous (drafts may degrade)
+            SPC_WRN("%s", "MTP catch-up without target rows; using zero rows\n");
+            zero_rows.assign((size_t) batch_in.n_tokens*n_embd, 0.0f);
+            h = zero_rows.data();
+        }
+        const bool store = merge_catchup && has_out && batch_in.n_tokens <= 8;
+        return process_impl(batch_in, h, store);
+    }
+
+    // decode the stored catch-up rows (see merge_catchup) on their own, with process_impl's memory checks
+    // the deferred prompt catch-ups (see process), decoded now with their target rows from the ring
+    bool process_deferred() {
+        auto * ctx_tgt = this->params.ctx_tgt;
         bool ok = true;
         const int64_t id_now = llama_nextn_decode_id(ctx_tgt);
         for (auto & d : deferred) {
@@ -1967,21 +1988,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             llama_batch_free(d.batch);
         }
         deferred.clear();
-        if (!ok) {
-            return false;
-        }
-        const float * h = llama_get_embeddings_nextn_back(ctx_tgt, 0);
-        if (h == nullptr) {
-            // no target rows for this batch: zero rows keep the head's memory contiguous (drafts may degrade)
-            SPC_WRN("%s", "MTP catch-up without target rows; using zero rows\n");
-            zero_rows.assign((size_t) batch_in.n_tokens*n_embd, 0.0f);
-            h = zero_rows.data();
-        }
-        const bool store = merge_catchup && has_out && batch_in.n_tokens <= 8;
-        return process_impl(batch_in, h, store);
+        return ok;
     }
 
-    // decode the stored catch-up rows (see merge_catchup) on their own, with process_impl's memory checks
+    // a context checkpoint is about to save the draft's state: everything held back goes in first, else the saved draft
+    // memory ends before the target's and a later restore wipes it ("MTP memory ... clearing it" on every agent turn)
+    bool flush() override {
+        return flush_catchup() && process_deferred();
+    }
+
     bool flush_catchup() {
         bool any = false;
         for (const auto & cu : cu_pend) {
@@ -3590,6 +3605,17 @@ void common_speculative_set_prompt_end(common_speculative * spec, llama_seq_id s
     for (auto & impl : spec->impls) {
         impl->set_prompt_end(seq_id, n_prompt);
     }
+}
+
+bool common_speculative_flush(common_speculative * spec) {
+    bool result = true;
+    if (spec == nullptr) {
+        return result;
+    }
+    for (auto & impl : spec->impls) {
+        result = result && impl->flush();
+    }
+    return result;
 }
 
 bool common_speculative_process(common_speculative * spec, const llama_batch & batch) {
