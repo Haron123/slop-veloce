@@ -2591,6 +2591,9 @@ struct llama_model_qwen35 : public llama_model_base {
 };
 
 
+// PLE early prefetch (llama_model_ple_prefetch): win = the tokens up to and including the n_new new ones
+void llama_qwen4exp_ple_prefetch(const llama_model & model, const llama_token * win, int32_t n_win, int32_t n_new);
+
 struct llama_model_qwen4exp : public llama_model_base {
     llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
 

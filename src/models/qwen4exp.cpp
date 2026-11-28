@@ -1719,6 +1719,69 @@ public:
     std::vector<llama_token> prev;
 };
 
+// the PLE table rows of one token: ctx[0] = the token, ctx[s] = the token s positions back (EOS once cut), see set_input
+static void qwen4exp_ple_rows(const llama_hparams & hp, const int64_t * ctx, int32_t * out) {
+    const int64_t n_gram   = hp.ple_ngram_size;
+    const int64_t per_gram = hp.ple_heads_per_ngram;
+    for (int64_t n = 2; n <= n_gram; ++n) {
+        uint64_t mixed = (uint64_t) ctx[0] * hp.ple_layer_multipliers[0];
+        for (int64_t j = 1; j < n; ++j) {
+            mixed ^= (uint64_t) ctx[j] * hp.ple_layer_multipliers[j];
+        }
+        const int64_t base = (n - 2) * per_gram;
+        for (int64_t g = 0; g < per_gram; ++g) {
+            const int64_t h_i = base + g;
+            out[h_i] = (int32_t) (mixed % hp.ple_head_vocab_sizes[h_i] + hp.ple_head_offsets[h_i]);
+        }
+    }
+}
+
+#ifndef _WIN32
+// ask the kernel for the table pages of these rows (reads run in parallel; a no-op when the table is not mmapped)
+static void qwen4exp_ple_willneed(const ggml_tensor * tab, const int32_t * rows, size_t n) {
+    if (tab == nullptr || tab->data == nullptr || tab->buffer == nullptr || !ggml_backend_buffer_is_host(tab->buffer)) {
+        return;
+    }
+    const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
+    for (size_t i = 0; i < n; ++i) {
+        const uintptr_t beg = ((uintptr_t) tab->data + (uintptr_t) rows[i]*tab->nb[1]) & ~(page - 1);
+        const uintptr_t end = (uintptr_t) tab->data + ((uintptr_t) rows[i] + 1)*tab->nb[1];
+        (void) madvise((void *) beg, end - beg, MADV_WILLNEED);
+    }
+}
+#endif
+
+void llama_qwen4exp_ple_prefetch(const llama_model & model, const llama_token * win, int32_t n_win, int32_t n_new) {
+#ifndef _WIN32
+    const auto & hp = model.hparams;
+    if (hp.ple_n_heads == 0 || n_new <= 0 || n_new > n_win) {
+        return;
+    }
+    const int64_t n_gram = hp.ple_ngram_size;
+    const int64_t eos    = hp.ple_eos_token_id;
+    thread_local std::vector<int32_t> rows;
+    rows.resize((size_t) hp.ple_n_heads * n_new);
+    int64_t ctx[LLAMA_MAX_PLE_NGRAM];
+    for (int32_t k = 0; k < n_new; ++k) {
+        const int32_t i = n_win - n_new + k;
+        if (win[i] < 0) {
+            return; // an image position: its rows use the image token, not worth the bookkeeping
+        }
+        ctx[0] = win[i];
+        bool cut = false;
+        for (int64_t sp = 1; sp < n_gram; ++sp) {
+            const llama_token t = cut || i - sp < 0 ? LLAMA_TOKEN_NULL : win[i - sp];
+            cut = cut || t < 0 || t == eos;
+            ctx[sp] = cut ? eos : t;
+        }
+        qwen4exp_ple_rows(hp, ctx, rows.data() + (size_t) k*hp.ple_n_heads);
+    }
+    qwen4exp_ple_willneed(model.per_layer_tok_embd, rows.data(), rows.size());
+#else
+    (void) model; (void) win; (void) n_win; (void) n_new;
+#endif
+}
+
 void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
     const auto & hp = pmodel.hparams;
 
@@ -1735,7 +1798,6 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
     const int64_t n_tokens = ubatch->n_tokens;
     const int64_t n_gram   = hp.ple_ngram_size;
     const int64_t n_heads  = hp.ple_n_heads;
-    const int64_t per_gram = hp.ple_heads_per_ngram;
     const int64_t eos      = hp.ple_eos_token_id;
     const int64_t n_prev   = n_gram - 1;
 
@@ -1765,18 +1827,7 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
             ctx[s] = cut ? eos : t;
         }
 
-        for (int64_t n = 2; n <= n_gram; ++n) {
-            uint64_t mixed = (uint64_t) ctx[0] * hp.ple_layer_multipliers[0];
-            for (int64_t j = 1; j < n; ++j) {
-                mixed ^= (uint64_t) ctx[j] * hp.ple_layer_multipliers[j];
-            }
-            const int64_t base = (n - 2) * per_gram;
-            for (int64_t g = 0; g < per_gram; ++g) {
-                const int64_t h_i = base + g;
-                idx[i * n_heads + h_i] =
-                    (int32_t) (mixed % hp.ple_head_vocab_sizes[h_i] + hp.ple_head_offsets[h_i]);
-            }
-        }
+        qwen4exp_ple_rows(hp, ctx.data(), idx.data() + i * n_heads);
     }
 
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
@@ -1786,15 +1837,8 @@ void llm_graph_input_ple::set_input(const llama_ubatch * ubatch) {
     // fault after the other in the gather (16 serial SATA reads cost ~3 ms per token; a 2048-token prompt of new text ran
     // at 1/3 speed). LLAMA_PLE_WILLNEED: 0 off, 1 every ubatch (default), 2 only ubatches of up to 8 tokens
     static const int willneed = [] { const char * e = getenv("LLAMA_PLE_WILLNEED"); return e ? atoi(e) : 1; }();
-    const ggml_tensor * tab = pmodel.per_layer_tok_embd;
-    if (willneed != 0 && (willneed == 1 || n_tokens <= 8) && tab != nullptr && tab->data != nullptr && tab->buffer != nullptr &&
-            ggml_backend_buffer_is_host(tab->buffer)) {
-        const uintptr_t page = (uintptr_t) sysconf(_SC_PAGESIZE);
-        for (const int32_t r : idx) {
-            const uintptr_t beg = ((uintptr_t) tab->data + (uintptr_t) r*tab->nb[1]) & ~(page - 1);
-            const uintptr_t end = (uintptr_t) tab->data + ((uintptr_t) r + 1)*tab->nb[1];
-            (void) madvise((void *) beg, end - beg, MADV_WILLNEED);
-        }
+    if (willneed != 0 && (willneed == 1 || n_tokens <= 8)) {
+        qwen4exp_ple_willneed(pmodel.per_layer_tok_embd, idx.data(), idx.size());
     }
 #endif
 }

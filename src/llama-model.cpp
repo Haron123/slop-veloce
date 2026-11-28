@@ -3613,3 +3613,9 @@ uint32_t llama_model_get_tok_embd(const struct llama_model * model, float * out)
 
     return (uint32_t) nelements;
 }
+
+void llama_model_ple_prefetch(const llama_model * model, const llama_token * win, int32_t n_win, int32_t n_new) {
+    if (model != nullptr && model->arch == LLM_ARCH_QWEN4EXP) {
+        llama_qwen4exp_ple_prefetch(*model, win, n_win, n_new);
+    }
+}

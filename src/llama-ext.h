@@ -16,6 +16,12 @@ LLAMA_API struct ggml_cgraph * llama_graph_reserve(
         uint32_t n_seqs,
         uint32_t n_outputs);
 
+// Read-ahead hint for the per-token table rows (PLE) that tokens about to be decoded will gather: win holds the
+// sequence's tokens up to and including the n_new new ones (the last n_new entries; at least n-gram - 1 tokens before
+// them, fewer only at the sequence start). Lets a speculative drafter start the table reads of the tokens it proposes
+// while it drafts; only a hint, nothing changes when the rows are already in RAM.
+LLAMA_API void llama_model_ple_prefetch(const struct llama_model * model, const llama_token * win, int32_t n_win, int32_t n_new);
+
 // Get the default ggml_type for a given ftype.
 LLAMA_API ggml_type llama_ftype_get_default_type(llama_ftype ftype);
 

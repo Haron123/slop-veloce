@@ -1589,6 +1589,30 @@ struct spec_mtp_timing {
 };
 static spec_mtp_timing g_spec_t;
 
+// LLAMA_PLE_EARLY (default 1): start the target's PLE table reads of a token as soon as it is known (the bonus token at
+// the start of the draft, each drafted token after it), so the SSD reads run while the drafter works instead of
+// stalling the next verify's input gather (new text: ~1 ms per step on a SATA SSD); only a read-ahead hint
+static void mtp_ple_prefetch(llama_context * ctx_tgt, const llama_tokens * prompt, llama_token id_last, const llama_tokens * drafted) {
+    static const bool on = [] { const char * e = getenv("LLAMA_PLE_EARLY"); return !e || atoi(e) != 0; }();
+    if (!on || ctx_tgt == nullptr || prompt == nullptr) {
+        return;
+    }
+    llama_token win[8 + 1 + 16];
+    int n = 0;
+    const size_t n_hist = std::min<size_t>(8, prompt->size());
+    for (size_t k = prompt->size() - n_hist; k < prompt->size(); ++k) {
+        win[n++] = (*prompt)[k];
+    }
+    win[n++] = id_last;
+    if (drafted != nullptr) {
+        const size_t n_d = std::min<size_t>(16, drafted->size());
+        for (size_t k = drafted->size() - n_d; k < drafted->size(); ++k) {
+            win[n++] = (*drafted)[k];
+        }
+    }
+    llama_model_ple_prefetch(llama_get_model(ctx_tgt), win, n, 1);
+}
+
 struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     common_params_speculative_draft params; // reuses the draft-model params slot (ctx_tgt/ctx_dft)
 
@@ -2224,6 +2248,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 cu.embd.clear();
             }
 
+            mtp_ple_prefetch(params.ctx_tgt, dp.prompt, dp.id_last, nullptr);
+
             common_batch_add(batch, dp.id_last, dp.pos0, { seq_id }, true);
             std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, pending_h[seq_id].data(), row_bytes);
 
@@ -2389,6 +2415,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 auto & result = *dp.result;
 
                 result.push_back(id);
+
+                mtp_ple_prefetch(params.ctx_tgt, dp.prompt, dp.id_last, &result);
 
                 if (len_limit[seq_id] <= (int) result.size()) {
                     drafting[seq_id] = false;
