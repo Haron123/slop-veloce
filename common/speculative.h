@@ -2,6 +2,7 @@
 
 #include "llama.h"
 #include "common.h"
+#include "sampling.h"
 
 struct common_speculative;
 
@@ -72,6 +73,13 @@ struct common_speculative_draft_params {
 
     // the generated draft from the last _draft() call
     llama_tokens * result;
+
+    // speculative sampling (common_sampler_sample_and_accept_n_rs): rs_temp > 0 = the target's temperature, the drafter
+    // samples each draft token from its top candidates at that temperature and records the distribution in result_q
+    // (one entry per draft token); 0 = greedy drafts. rs_seed seeds the draft draws
+    float                          rs_temp  = 0.0f;
+    uint32_t                       rs_seed  = 0;
+    std::vector<common_draft_q> *  result_q = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

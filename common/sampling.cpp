@@ -13,6 +13,7 @@
 #include <cctype>
 #include <climits>
 #include <cmath>
+#include <random>
 #include <cstring>
 #include <unordered_map>
 #include <vector>
@@ -180,6 +181,9 @@ struct common_sampler {
     // rejected token is resampled exactly as there (LLAMA_SAMPLER_FAST_LAZY=0: off)
     bool    greedy_lz    = false;
     int32_t topk_fast_lz = 0;
+
+    // speculative sampling: the verifier's own uniforms (accept tests and residual draws)
+    std::mt19937 rs_rng;
 
     void reset() {
         prev.clear();
@@ -567,6 +571,9 @@ struct common_sampler * common_sampler_init(
         }
     }
 
+    // a fixed seed keeps runs reproducible; the default seed draws a random one, like the chain's dist sampler
+    result->rs_rng.seed(params.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : params.seed ^ 0x5bd1e995u);
+
     return result;
 }
 
@@ -652,6 +659,7 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .topk_fast = */ gsmpl->topk_fast,
         /* .greedy_lz = */ gsmpl->greedy_lz,
         /* .topk_fast_lz = */ gsmpl->topk_fast_lz,
+        /* .rs_rng = */ gsmpl->rs_rng,
     };
 }
 
@@ -676,6 +684,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->topk_fast  = src->topk_fast;
     dst->greedy_lz    = src->greedy_lz;
     dst->topk_fast_lz = src->topk_fast_lz;
+    dst->rs_rng       = src->rs_rng;
     dst->t_total_us = src->t_total_us;
 }
 
@@ -898,6 +907,174 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     return id;
 }
 
+bool common_sampler_rs_ok(const struct common_sampler * gsmpl) {
+    static const bool on = [] { const char * e = getenv("LLAMA_SPEC_RS"); return !e || atoi(e) != 0; }();
+    return on && gsmpl != nullptr && !gsmpl->greedy && !gsmpl->greedy_lz && gsmpl->params.temp > 0.0f &&
+        (gsmpl->topk_fast > 0 || gsmpl->topk_fast_lz > 0);
+}
+
+// the target's sampling distribution at idx through the top-k fast path: cur_p = the candidates left by the chain with
+// their probabilities (the dist sampler normalizes them); false when the fast path cannot serve this position
+static bool rs_target_dist(struct common_sampler * gsmpl, struct llama_context * ctx, int idx) {
+    int32_t k = gsmpl->topk_fast;
+    if (k == 0 && gsmpl->topk_fast_lz > 0) {
+        const bool rb_pass = gsmpl->rbudget == nullptr || common_reasoning_budget_get_state(gsmpl->rbudget) != REASONING_BUDGET_FORCING;
+        if (rb_pass && !grammar_should_apply(gsmpl)) {
+            k = gsmpl->topk_fast_lz;
+        }
+    }
+    if (k == 0 || llama_get_sampled_logits_ith(ctx, idx) || llama_get_sampled_probs_ith(ctx, idx)) {
+        return false;
+    }
+    thread_local std::vector<int32_t> tk_ids;
+    thread_local std::vector<float>   tk_vals;
+    tk_ids.resize(k);
+    tk_vals.resize(k);
+    if (llama_get_logits_topk_ith(ctx, idx, tk_ids.data(), tk_vals.data(), k) == k) {
+        gsmpl->cur.resize(k);
+        for (int32_t q = 0; q < k; ++q) {
+            gsmpl->cur[q] = llama_token_data{tk_ids[q], tk_vals[q], 0.0f};
+        }
+        gsmpl->cur_p = { gsmpl->cur.data(), (size_t) k, -1, true };
+    } else {
+        const float * logits = llama_get_logits_ith(ctx, idx);
+        if (logits == nullptr) {
+            return false;
+        }
+        gsmpl->set_logits_topk(logits, llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx))), k);
+    }
+    llama_sampler_apply(gsmpl->chain, &gsmpl->cur_p);
+    return gsmpl->cur_p.size > 0 && gsmpl->cur_p.selected >= 0;
+}
+
+std::vector<llama_token> common_sampler_sample_and_accept_n_rs(struct common_sampler * gsmpl, struct llama_context * ctx,
+        const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<common_draft_q> & dq, bool is_replay) {
+    GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+
+    std::vector<llama_token> result;
+    result.reserve(idxs.size());
+
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+
+    for (size_t i = 0; i < draft.size(); i++) {
+        if (is_replay) {
+            common_sampler_accept(gsmpl, draft[i], true);
+            result.push_back(draft[i]);
+            continue;
+        }
+        const common_draft_q * q = i < dq.size() && dq[i].n > 0 ? &dq[i] : nullptr;
+        if (q == nullptr || !rs_target_dist(gsmpl, ctx, idxs[i])) {
+            // exact match (a greedy draft, or a position the fast path cannot serve)
+            const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], false);
+            common_sampler_accept(gsmpl, id, true);
+            result.push_back(id);
+            if (draft[i] != id) {
+                return result;
+            }
+            continue;
+        }
+        const llama_token_data_array & cur_p = gsmpl->cur_p;
+        auto q_of = [&](llama_token t) -> double {
+            for (int k = 0; k < q->n; ++k) {
+                if (q->ids[k] == t) {
+                    return q->p[k];
+                }
+            }
+            return 0.0;
+        };
+        double p_d = 0.0;
+        for (size_t c = 0; c < cur_p.size; ++c) {
+            if (cur_p.data[c].id == draft[i]) {
+                p_d = cur_p.data[c].p;
+                break;
+            }
+        }
+        const double q_d = q_of(draft[i]);
+        if (q_d > 0.0 && uni(gsmpl->rs_rng) * q_d < p_d) {
+            common_sampler_accept(gsmpl, draft[i], true);
+            result.push_back(draft[i]);
+            continue;
+        }
+        // rejected: a token of the residual max(0, p - q), renormalized
+        double z = 0.0;
+        for (size_t c = 0; c < cur_p.size; ++c) {
+            z += std::max(0.0, (double) cur_p.data[c].p - q_of(cur_p.data[c].id));
+        }
+        llama_token id = cur_p.data[cur_p.selected].id; // z == 0 only by rounding (p == q): the chain's own draw
+        if (z > 0.0) {
+            const double u = uni(gsmpl->rs_rng) * z;
+            double run = 0.0;
+            for (size_t c = 0; c < cur_p.size; ++c) {
+                const double r = std::max(0.0, (double) cur_p.data[c].p - q_of(cur_p.data[c].id));
+                if (r <= 0.0) {
+                    continue;
+                }
+                id = cur_p.data[c].id;
+                run += r;
+                if (run >= u) {
+                    break;
+                }
+            }
+        }
+        common_sampler_accept(gsmpl, id, true);
+        result.push_back(id);
+        return result;
+    }
+
+    const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[draft.size()], false);
+    common_sampler_accept(gsmpl, id, true);
+    result.push_back(id);
+
+    return result;
+}
+
+static bool spec_stats_on() { static const bool on = getenv("LLAMA_SPEC_STATS") != nullptr; return on; }
+struct spec_q_entry { int n = 0; int32_t ids[16]; float lg[16]; };
+static spec_q_entry g_spec_q[8];
+void common_spec_stats_set_q(int pos, const int32_t * ids, const float * logits, int n) {
+    if (!spec_stats_on() || pos < 0 || pos >= 8) {
+        return;
+    }
+    n = std::min(n, 16);
+    g_spec_q[pos].n = n;
+    for (int k = 0; k < n; ++k) { g_spec_q[pos].ids[k] = ids[k]; g_spec_q[pos].lg[k] = logits[k]; }
+}
+static void spec_stats_add(const llama_token_data_array & cur_p, int pos, llama_token draft_tok, float temp) {
+    static double s_greedy = 0, s_rs[3] = {0, 0, 0}; static long n = 0;
+    const spec_q_entry & q = g_spec_q[pos];
+    if (q.n == 0) {
+        return;
+    }
+    // target p over its candidates (after the chain: dist set p)
+    double p_d = 0.0;
+    for (size_t i = 0; i < cur_p.size; ++i) {
+        if (cur_p.data[i].id == draft_tok) { p_d = cur_p.data[i].p; }
+    }
+    s_greedy += p_d;
+    // q = softmax(drafter logits / Td) over its top candidates, Td in {temp, 0.7 temp, 1.3 temp}
+    const float tds[3] = { temp, 0.7f*temp, 1.3f*temp };
+    for (int v = 0; v < 3; ++v) {
+        const float td = std::max(tds[v], 1e-3f);
+        double z = 0; double qv[16];
+        for (int k = 0; k < q.n; ++k) { qv[k] = exp((q.lg[k] - q.lg[0])/td); z += qv[k]; }
+        double acc = 0;
+        for (int k = 0; k < q.n; ++k) {
+            const double qk = qv[k]/z;
+            double pk = 0;
+            for (size_t i = 0; i < cur_p.size; ++i) {
+                if (cur_p.data[i].id == q.ids[k]) { pk = cur_p.data[i].p; break; }
+            }
+            acc += std::min(pk, qk);
+        }
+        s_rs[v] += acc;
+    }
+    n++;
+    if (n % 500 == 0) {
+        fprintf(stderr, "spec stats: %ld positions: greedy draft accept %.3f, rejection sampling %.3f (Td = T) %.3f (0.7 T) %.3f (1.3 T)\n",
+                n, s_greedy/n, s_rs[0]/n, s_rs[1]/n, s_rs[2]/n);
+    }
+}
+
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, bool grammar_first) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
@@ -907,6 +1084,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     size_t i = 0;
     for (; i < draft.size(); i++) {
         const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+        if (spec_stats_on() && gsmpl->cur_p.size > 1) {
+            spec_stats_add(gsmpl->cur_p, (int) i, draft[i], gsmpl->params.temp);
+        }
 
         common_sampler_accept(gsmpl, id, true);
 

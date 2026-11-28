@@ -292,6 +292,11 @@ struct server_slot {
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
 
+    // speculative sampling: the draft distribution of each draft token (LLAMA_SPEC_RS), and whether the last verify
+    // used it (a checkpoint replay of its result then accepts the replayed tokens as decided)
+    std::vector<common_draft_q> spec_draft_q;
+    bool spec_rs_last = false;
+
     // TODO: move members that belong to the task (such as `generated_text`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
     std::unique_ptr<const server_task> task;
@@ -3128,7 +3133,8 @@ private:
 
                         slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
 
-                        common_speculative_get_draft_params(spec.get(), slot.id) = {
+                        auto & dpar = common_speculative_get_draft_params(spec.get(), slot.id);
+                        dpar = {
                             /* .drafting = */ true,
                             /* .n_max    = */ n_draft_max,
                             /* .pos0     = */ slot.prompt.tokens.pos_next(),
@@ -3136,6 +3142,12 @@ private:
                             /* .prompt   = */ &slot.spec_prompt,
                             /* .result   = */ &slot.spec_draft,
                         };
+                        slot.spec_draft_q.clear();
+                        if (common_sampler_rs_ok(slot.smpl.get())) {
+                            dpar.rs_temp  = slot.task->params.sampling.temp;
+                            dpar.rs_seed  = common_sampler_get_seed(slot.smpl.get());
+                            dpar.result_q = &slot.spec_draft_q;
+                        }
 
                         drafting.push_back(&slot);
                     }
@@ -4091,7 +4103,14 @@ private:
 
                 GGML_ASSERT(slot.spec_i_batch.size() == n_draft + 1);
                 const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
-                auto accepted = synth_probs.empty()
+                // speculative sampling when the drafter sampled this draft (or a replay of such a verify's result)
+                const bool use_rs = synth_probs.empty() &&
+                    ((!slot.spec_is_replay && slot.spec_draft_q.size() >= slot.spec_draft.size()) || (slot.spec_is_replay && slot.spec_rs_last));
+                slot.spec_rs_last = use_rs;
+                auto accepted = use_rs
+                    ? common_sampler_sample_and_accept_n_rs(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft,
+                            slot.spec_draft_q, slot.spec_is_replay)
+                    : synth_probs.empty()
                     ? common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft)
                     : server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, slot.spec_i_batch, slot.spec_draft,

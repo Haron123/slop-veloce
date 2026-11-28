@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <random>
 #include <cstring>
 #include <iomanip>
 #include <map>
@@ -2249,6 +2250,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
 
             mtp_ple_prefetch(params.ctx_tgt, dp.prompt, dp.id_last, nullptr);
+            if (dp.result_q != nullptr) {
+                dp.result_q->clear();
+            }
 
             common_batch_add(batch, dp.id_last, dp.pos0, { seq_id }, true);
             std::memcpy(batch.embd + (size_t) (batch.n_tokens - 1) * n_embd, pending_h[seq_id].data(), row_bytes);
@@ -2322,10 +2326,36 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     float tv[TK]; int32_t ti[TK];
                     const int32_t nt = llama_get_logits_topk_ith(ctx_dft, i_last[seq_id], ti, tv, TK);
                     GGML_ASSERT(nt > 0 && "MTP draft: no top-k candidates");
+                    auto & dps = dparams.at(seq_id);
+                    common_spec_stats_set_q((int) dps.result->size(), ti, tv, nt);
                     float sum = 0.0f;
                     for (int k = 0; k < nt; ++k) { sum += expf(tv[k] - tv[0]); }
                     id  = ti[0];
                     p_0 = 1.0f/sum;
+                    if (dps.rs_temp > 0.0f && dps.result_q != nullptr) {
+                        // speculative sampling: draw the draft token from q = softmax(top-k logits / T), recorded for
+                        // the verifier (p_0 above keeps steering the draft length as for a greedy draft)
+                        common_draft_q q;
+                        q.n = nt;
+                        double z = 0.0;
+                        double qv[TK];
+                        for (int k = 0; k < nt; ++k) { qv[k] = exp((double) (tv[k] - tv[0])/dps.rs_temp); z += qv[k]; }
+                        const size_t pos = dps.result->size();
+                        std::mt19937 rng(dps.rs_seed*2654435761u ^ (uint32_t) (dps.pos0 + 1)*40503u ^ (uint32_t) pos*2246822519u);
+                        const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng)*z;
+                        double run = 0.0;
+                        int pick = nt - 1;
+                        for (int k = 0; k < nt; ++k) {
+                            run += qv[k];
+                            if (run >= u) { pick = k; break; }
+                        }
+                        for (int k = 0; k < nt; ++k) { q.ids[k] = ti[k]; q.p[k] = (float) (qv[k]/z); }
+                        id = ti[pick];
+                        if (dps.result_q->size() != pos) {
+                            dps.result_q->resize(pos); // keep one entry per draft token
+                        }
+                        dps.result_q->push_back(q);
+                    }
                 } else
                 if (fast_sample && backend_chains[seq_id] == nullptr) {
                     const float * lg = llama_get_logits_ith(ctx_dft, i_last[seq_id]);
@@ -2467,6 +2497,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
+                if (dp.result_q != nullptr) {
+                    dp.result_q->clear();
+                }
             }
             len_ctl[seq_id].last_len = (int) dp.result->size();
         }

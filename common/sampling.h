@@ -71,6 +71,29 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 // (a context with llama_set_logits_topk "only" can then serve it)
 int32_t common_sampler_logits_topk_need(const struct common_sampler * gsmpl);
 
+// speculative sampling (rejection sampling of drafts, LLAMA_SPEC_RS): the distribution a draft token was sampled from,
+// over the drafter's top candidates (n = 0: a greedy draft, verified by exact match)
+struct common_draft_q {
+    int32_t n = 0;
+    int32_t ids[16];
+    float   p[16];
+};
+
+// true: this sampler can verify sampled drafts by rejection sampling (temperature > 0 and the top-k fast path); the
+// drafter then samples from q and the verifier keeps the target's distribution exactly
+bool common_sampler_rs_ok(const struct common_sampler * gsmpl);
+
+// as common_sampler_sample_and_accept_n, with draft[i] sampled from dq[i]: accepted with probability min(1, p/q), a
+// rejection emits a token of the residual max(0, p - q) (Leviathan et al. / Chen et al. speculative sampling); positions
+// whose sampling the fast path cannot serve (an applying grammar, a forcing budget) and entries with n = 0 fall back to
+// exact match. is_replay: the draft repeats tokens already decided (checkpoint replay): accepted as they are
+std::vector<llama_token> common_sampler_sample_and_accept_n_rs(struct common_sampler * gsmpl, struct llama_context * ctx,
+        const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<common_draft_q> & dq, bool is_replay);
+
+// LLAMA_SPEC_STATS=1 (diagnostics): the drafter records its top candidates per draft position, the verifier compares
+// the acceptance of the greedy draft (p_target(draft)) with that of rejection sampling (sum min(p_target, q_draft))
+void common_spec_stats_set_q(int pos, const int32_t * ids, const float * logits, int n);
+
 // generalized version of common_sampler_sample
 //
 // will cross-reference the sampled tokens with a batch of draft tokens and accept those that match
