@@ -2371,6 +2371,16 @@ private:
     }
 
     // n_tokens_cur: the number of tokens added to the batch for the current slot
+    // host buffers of erased context checkpoints, reused by the next ones (zero-filling and faulting in a fresh 113 MiB
+    // recurrent-state buffer cost ~60 ms per checkpoint, i.e. per agent turn). LLAMA_CKPT_SPARE = how many to keep (2)
+    std::vector<std::vector<uint8_t>> ckpt_spare;
+    void ckpt_spare_put(std::vector<uint8_t> && buf) {
+        static const size_t n_keep = [] { const char * e = getenv("LLAMA_CKPT_SPARE"); return e ? (size_t) atoi(e) : (size_t) 2; }();
+        if (buf.capacity() > 0 && ckpt_spare.size() < n_keep) {
+            ckpt_spare.push_back(std::move(buf));
+        }
+    }
+
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
@@ -2396,6 +2406,11 @@ private:
                 reuse_tgt = std::move(c.data_tgt);
             }
         };
+        // a buffer freed by the turn-start cleanup (an agent turn otherwise allocated a fresh one: ~60 ms per checkpoint)
+        if (!ckpt_spare.empty()) {
+            reuse_tgt = std::move(ckpt_spare.back());
+            ckpt_spare.pop_back();
+        }
 
         // evict checkpoints within min-step of a previous checkpoint, unless they were
         // created by the current task
@@ -3525,9 +3540,10 @@ private:
                                 // erase any checkpoints with pos_max > pos_next
                                 llama_synchronize(ctx_tgt); // (complete any async checkpoint capture first)
                                 for (auto it = slot.prompt.checkpoints.begin(); it != slot.prompt.checkpoints.end();) {
-                                    const auto & cur = *it;
+                                    auto & cur = *it;
                                     if (cur.pos_max > pos_next) {
                                         SLT_TRC(slot, "erased invalidated context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_swa = %d, pos_next = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, n_swa, pos_next, (float) cur.size() / 1024 / 1024);
+                                        ckpt_spare_put(std::move(cur.data_tgt)); // (its capture is complete: synchronized above)
                                         it = slot.prompt.checkpoints.erase(it);
                                     } else {
                                         ++it;

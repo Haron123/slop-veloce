@@ -3,6 +3,9 @@
 
 #include "build-info.h"
 #include "common.h"
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #include "fit.h"
 #include "log.h"
 #include "llama.h"
@@ -2328,6 +2331,21 @@ void common_prompt_checkpoint::update_tgt(
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
 
+    // a new buffer (a recurrent state: ~113 MiB) is asked for as transparent huge pages before resize() zero-fills it:
+    // with 4 KiB pages the fill faulted ~29K pages in (~60 ms per checkpoint, i.e. per agent turn while the checkpoint
+    // list grows). LLAMA_CKPT_THP=0: off
+#ifdef __linux__
+    static const bool thp = [] { const char * e = getenv("LLAMA_CKPT_THP"); return !e || atoi(e) != 0; }();
+    if (thp && ckpt_size > data_tgt.capacity() && ckpt_size >= (8u << 20)) {
+        data_tgt.reserve(ckpt_size);
+        const uintptr_t huge = (uintptr_t) 2 << 20;
+        const uintptr_t beg  = ((uintptr_t) data_tgt.data() + data_tgt.size() + huge - 1) & ~(huge - 1);
+        const uintptr_t end  = ((uintptr_t) data_tgt.data() + data_tgt.capacity()) & ~(huge - 1);
+        if (end > beg) {
+            (void) madvise((void *) beg, end - beg, MADV_HUGEPAGE);
+        }
+    }
+#endif
     data_tgt.resize(ckpt_size);
 
     const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
