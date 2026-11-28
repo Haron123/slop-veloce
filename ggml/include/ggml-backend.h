@@ -381,7 +381,7 @@ extern "C" {
     // Meta backend
     //
 
-#define GGML_BACKEND_META_MAX_DEVICES 16
+#define GGML_BACKEND_META_MAX_DEVICES 4 // was 16; this fork targets 2 GPUs: each split state (copied by value on every lookup) shrinks 2.1 KB -> 0.6 KB
 
     enum ggml_backend_meta_split_axis {
         // tensor split by tensor dimensions:
