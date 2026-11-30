@@ -15,6 +15,7 @@
 #include <map>
 #include <thread>
 #include <vector>
+#include <future>
 
 struct llama_model;
 class llama_batch_allocr;
@@ -463,6 +464,10 @@ public:
         ~state_async_slot();
     };
     std::vector<std::unique_ptr<state_async_slot>> state_async_slots;
+
+    // background PLE row prefetch of the ubatches after the first one of a prompt batch (see decode)
+    std::future<void> ple_prefetch_job;
+    void ple_prefetch_wait();
     // host-sourced state loads (a context checkpoint restore) go through this pinned staging with async uploads
     ggml_backend_buffer_ptr state_load_pinned;
     void state_async_finish();

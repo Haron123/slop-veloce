@@ -10,6 +10,8 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-ext.h"
+
+#include <future>
 #include "llama-sampler.h"
 #include "llama.h"
 
@@ -593,6 +595,8 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    // the PLE prefetch of a prompt batch reads the model's table tensor: done before the model can go
+    ple_prefetch_wait();
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
@@ -2156,6 +2160,12 @@ struct llama_decode_phases_guard {
     }
 };
 
+void llama_context::ple_prefetch_wait() {
+    if (ple_prefetch_job.valid()) {
+        ple_prefetch_job.wait();
+    }
+}
+
 int llama_context::decode(const llama_batch & batch_inp) {
     const bool dph_tgt = batch_inp.n_tokens >= 2 && batch_inp.n_tokens <= 8 && cparams.ctx_other == nullptr;
     const bool dph_dft = batch_inp.n_tokens == 1 && cparams.ctx_other != nullptr;
@@ -2253,6 +2263,24 @@ int llama_context::decode(const llama_batch & batch_inp) {
     g_tok_t.mark(1);
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
+
+    // a batch of several ubatches (a prompt) of a model with a PLE table: ask for the table rows of every ubatch after
+    // the first in the background now, so their reads overlap the GPU work of the earlier ubatches. Each ubatch's own
+    // set_input still asks for its rows; the reads it waits for are then mostly in flight or done (new text, table
+    // not in the page cache). LLAMA_PLE_BATCH_PREFETCH=0: off
+    {
+        static const bool ple_pf = [] { const char * e = getenv("LLAMA_PLE_BATCH_PREFETCH"); return !e || atoi(e) != 0; }();
+        if (ple_pf && batch_inp.token && batch_inp.embd == nullptr && n_tokens_all > cparams.n_ubatch &&
+                model.hparams.ple_n_heads > 0) {
+            ple_prefetch_wait();
+            auto toks = std::make_shared<std::vector<llama_token>>(batch_inp.token, batch_inp.token + batch_inp.n_tokens);
+            const llama_model * mdl = &model;
+            const int32_t n_new = (int32_t) toks->size() - (int32_t) cparams.n_ubatch;
+            ple_prefetch_job = std::async(std::launch::async, [mdl, toks, n_new]() {
+                llama_model_ple_prefetch(mdl, toks->data(), (int32_t) toks->size(), n_new);
+            });
+        }
+    }
     const uint32_t n_outputs_all = balloc->get_n_outputs();
 
     if (output_all) {
