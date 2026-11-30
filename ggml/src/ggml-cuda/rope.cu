@@ -1237,6 +1237,46 @@ static __global__ void __launch_bounds__(256) qsa_pool_fused(const qsa_pool_args
     const int64_t row = (int64_t) blockIdx.x*(blockDim.x / WARP_SIZE) + wrow;
     const bool live = row < a.m;
     const int ncols = a.ncols;
+    // the angles do not depend on the row's values: computed first, so their latency (powf, the trig range reduction)
+    // overlaps the loads and the norm
+    float cs[2] = {0.0f, 0.0f}, sn[2] = {0.0f, 0.0f};
+    {
+        const int half_dims = a.n_dims/2;
+        const int sect_dims = a.sec.v[0] + a.sec.v[1] + a.sec.v[2] + a.sec.v[3];
+        const int sec_w = a.sec.v[1] + a.sec.v[0];
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const int jj = lane + q*WARP_SIZE;
+            if (!live || jj >= half_dims) {
+                continue;
+            }
+            const float pw = powf(a.theta_scale, (2*jj) / 2.0f);
+            const int sector = jj % sect_dims;
+            float theta_base = 0.0;
+            if (a.imrope) {
+                if (sector % 3 == 1 && sector < 3 * a.sec.v[1]) {
+                    theta_base = a.pos[row + a.m * 1] * pw;
+                } else if (sector % 3 == 2 && sector < 3 * a.sec.v[2]) {
+                    theta_base = a.pos[row + a.m * 2] * pw;
+                } else if (sector % 3 == 0 && sector < 3 * a.sec.v[0]) {
+                    theta_base = a.pos[row] * pw;
+                } else {
+                    theta_base = a.pos[row + a.m * 3] * pw;
+                }
+            } else {
+                if (sector < a.sec.v[0]) {
+                    theta_base = a.pos[row] * pw;
+                } else if (sector >= a.sec.v[0] && sector < sec_w) {
+                    theta_base = a.pos[row + a.m * 1] * pw;
+                } else if (sector >= sec_w && sector < sec_w + a.sec.v[2]) {
+                    theta_base = a.pos[row + a.m * 2] * pw;
+                } else if (sector >= sec_w + a.sec.v[2]) {
+                    theta_base = a.pos[row + a.m * 3] * pw;
+                }
+            }
+            rope_yarn<true>(theta_base/1.0f, a.freq_scale, a.corr, 2*jj, a.ext_factor, a.attn_factor, cs[q], sn[q]);
+        }
+    }
     // mean of the members (k_get_rows_mean: per element, the member rows summed in order, times 1/r), laid out as
     // rms_norm_f32_narrow's float4 lanes; the member cells are read once, each member row as 4 halves per lane
     const float scale = 1.0f / (float) a.r;
@@ -1268,11 +1308,11 @@ static __global__ void __launch_bounds__(256) qsa_pool_fused(const qsa_pool_args
             v[kk] = make_float4(e0*scale, e1*scale, e2*scale, e3*scale);
             // the contraction rms_norm_f32_narrow compiles to (y*y, then fma x, z, w): pinned, as another fma order
             // rounds differently
-            float t = __fmul_rn(v[kk].y, v[kk].y);
-            t = __fmaf_rn(v[kk].x, v[kk].x, t);
-            t = __fmaf_rn(v[kk].z, v[kk].z, t);
-            t = __fmaf_rn(v[kk].w, v[kk].w, t);
-            ss += t;
+            float sq = __fmul_rn(v[kk].y, v[kk].y);
+            sq = __fmaf_rn(v[kk].x, v[kk].x, sq);
+            sq = __fmaf_rn(v[kk].z, v[kk].z, sq);
+            sq = __fmaf_rn(v[kk].w, v[kk].w, sq);
+            ss += sq;
         }
     }
     ss = warp_reduce_sum(ss);
@@ -1293,8 +1333,6 @@ static __global__ void __launch_bounds__(256) qsa_pool_fused(const qsa_pool_args
     }
     // rotation (rope_multi) and the f16 store (k_set_rows)
     const int half_dims = a.n_dims/2;
-    const int sect_dims = a.sec.v[0] + a.sec.v[1] + a.sec.v[2] + a.sec.v[3];
-    const int sec_w = a.sec.v[1] + a.sec.v[0];
     half * drow = a.dst + a.dst_idx[row]*a.dst_row;
     // channels outside the rotated range pass through
     for (int c = lane; c < ncols; c += WARP_SIZE) {
@@ -1302,48 +1340,24 @@ static __global__ void __launch_bounds__(256) qsa_pool_fused(const qsa_pool_args
             drow[c] = ggml_cuda_cast<half>(rows[wrow][c]);
         }
     }
-    // one rotated pair per lane step: pw, cos and sin once per pair, as rope_multi
-    for (int jj = lane; jj < half_dims; jj += WARP_SIZE) {
-        {
-            const float pw = powf(a.theta_scale, (2*jj) / 2.0f);
-            const int sector = jj % sect_dims;
-            float theta_base = 0.0;
-            if (a.imrope) {
-                if (sector % 3 == 1 && sector < 3 * a.sec.v[1]) {
-                    theta_base = a.pos[row + a.m * 1] * pw;
-                } else if (sector % 3 == 2 && sector < 3 * a.sec.v[2]) {
-                    theta_base = a.pos[row + a.m * 2] * pw;
-                } else if (sector % 3 == 0 && sector < 3 * a.sec.v[0]) {
-                    theta_base = a.pos[row] * pw;
-                } else {
-                    theta_base = a.pos[row + a.m * 3] * pw;
-                }
-            } else {
-                if (sector < a.sec.v[0]) {
-                    theta_base = a.pos[row] * pw;
-                } else if (sector >= a.sec.v[0] && sector < sec_w) {
-                    theta_base = a.pos[row + a.m * 1] * pw;
-                } else if (sector >= sec_w && sector < sec_w + a.sec.v[2]) {
-                    theta_base = a.pos[row + a.m * 2] * pw;
-                } else if (sector >= sec_w + a.sec.v[2]) {
-                    theta_base = a.pos[row + a.m * 3] * pw;
-                }
-            }
-            float cos_theta;
-            float sin_theta;
-            rope_yarn<true>(theta_base/1.0f, a.freq_scale, a.corr, 2*jj, a.ext_factor, a.attn_factor, cos_theta, sin_theta);
-            const float x0 = rows[wrow][a.n_offs + jj];
-            const float x1 = rows[wrow][a.n_offs + jj + half_dims];
-            // rope_multi's compiled form (the cos products fused, the sin products rounded first), and the f32 rounding
-            // step kept: rope_multi stores f32 and k_set_rows converts it, while the compiler would fold the conversion
-            // into the fma (v_fma_mixlo_f16: one rounding instead of two)
-            float y0 = __fmaf_rn(x0, cos_theta, -__fmul_rn(x1, sin_theta));
-            float y1 = __fmaf_rn(x1, cos_theta,  __fmul_rn(x0, sin_theta));
-            asm volatile("" : "+v"(y0));
-            asm volatile("" : "+v"(y1));
-            drow[a.n_offs + jj]             = ggml_cuda_cast<half>(y0);
-            drow[a.n_offs + jj + half_dims] = ggml_cuda_cast<half>(y1);
+    // the rotation (rope_multi) with the angles from above, then the f16 store (k_set_rows)
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+        const int jj = lane + q*WARP_SIZE;
+        if (jj >= half_dims) {
+            continue;
         }
+        const float x0 = rows[wrow][a.n_offs + jj];
+        const float x1 = rows[wrow][a.n_offs + jj + half_dims];
+        // rope_multi's compiled form (the cos products fused, the sin products rounded first), and the f32 rounding
+        // step kept: rope_multi stores f32 and k_set_rows converts it, while the compiler would fold the conversion
+        // into the fma (v_fma_mixlo_f16: one rounding instead of two)
+        float y0 = __fmaf_rn(x0, cs[q], -__fmul_rn(x1, sn[q]));
+        float y1 = __fmaf_rn(x1, cs[q],  __fmul_rn(x0, sn[q]));
+        asm volatile("" : "+v"(y0));
+        asm volatile("" : "+v"(y1));
+        drow[a.n_offs + jj]             = ggml_cuda_cast<half>(y0);
+        drow[a.n_offs + jj + half_dims] = ggml_cuda_cast<half>(y1);
     }
 }
 
@@ -1452,4 +1466,197 @@ int ggml_cuda_qsa_pool_fused(ggml_backend_cuda_context & ctx, const ggml_cgraph 
     qsa_pool_fused<<<(unsigned) ((m + rows_per_block - 1)/rows_per_block), 256, 0, ctx.stream()>>>(a);
     CUDA_CHECK(cudaGetLastError());
     return idx[4] - i;
+}
+
+// ---- qwen4exp indexer query: RMS_NORM * w -> ROPE(multi), f32, in one kernel (GGML_CUDA_QSA_Q_FUSE=0 off) -----------
+// one warp per (head, token) row of 128; the norm as rms_norm_f32_narrow and the rotation as rope_multi, with the same
+// pinned fma forms as qsa_pool_fused: bit-identical
+struct qsa_q_args {
+    const float * x; float * dst; const float * w; float eps;
+    const int32_t * pos;                 // [4*n_tok]
+    int64_t nrows; int n_heads, n_tok, ncols, n_dims, n_offs;
+    float theta_scale, freq_scale, ext_factor, attn_factor;
+    rope_corr_dims corr;
+    mrope_sections sec;
+    bool imrope;
+};
+
+static __global__ void __launch_bounds__(256) qsa_q_norm_rope(const qsa_q_args a) {
+    __shared__ float rows[256 / WARP_SIZE][128];
+    const int wrow = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int64_t row = (int64_t) blockIdx.x*(blockDim.x / WARP_SIZE) + wrow;
+    const bool live = row < a.nrows;
+    const int ncols = a.ncols;
+    const int t = live ? (int) (row / a.n_heads) : 0;   // rope_multi's i2: the token
+    // the angles do not depend on the row's values: computed first, so their latency (powf, the trig range reduction)
+    // overlaps the loads and the norm
+    float cs[2] = {0.0f, 0.0f}, sn[2] = {0.0f, 0.0f};
+    {
+        const int half_dims = a.n_dims/2;
+        const int sect_dims = a.sec.v[0] + a.sec.v[1] + a.sec.v[2] + a.sec.v[3];
+        const int sec_w = a.sec.v[1] + a.sec.v[0];
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const int jj = lane + q*WARP_SIZE;
+            if (!live || jj >= half_dims) {
+                continue;
+            }
+            const float pw = powf(a.theta_scale, (2*jj) / 2.0f);
+            const int sector = jj % sect_dims;
+            float theta_base = 0.0;
+            if (a.imrope) {
+                if (sector % 3 == 1 && sector < 3 * a.sec.v[1]) {
+                    theta_base = a.pos[t + a.n_tok * 1] * pw;
+                } else if (sector % 3 == 2 && sector < 3 * a.sec.v[2]) {
+                    theta_base = a.pos[t + a.n_tok * 2] * pw;
+                } else if (sector % 3 == 0 && sector < 3 * a.sec.v[0]) {
+                    theta_base = a.pos[t] * pw;
+                } else {
+                    theta_base = a.pos[t + a.n_tok * 3] * pw;
+                }
+            } else {
+                if (sector < a.sec.v[0]) {
+                    theta_base = a.pos[t] * pw;
+                } else if (sector >= a.sec.v[0] && sector < sec_w) {
+                    theta_base = a.pos[t + a.n_tok * 1] * pw;
+                } else if (sector >= sec_w && sector < sec_w + a.sec.v[2]) {
+                    theta_base = a.pos[t + a.n_tok * 2] * pw;
+                } else if (sector >= sec_w + a.sec.v[2]) {
+                    theta_base = a.pos[t + a.n_tok * 3] * pw;
+                }
+            }
+            rope_yarn<true>(theta_base/1.0f, a.freq_scale, a.corr, 2*jj, a.ext_factor, a.attn_factor, cs[q], sn[q]);
+        }
+    }
+    const float4 * xr = (const float4 *) (a.x + (live ? row : 0)*ncols);
+    float4 v[4];
+    float ss = 0.0f;
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+        const int j = lane + kk*WARP_SIZE;
+        if (live && j < ncols/4) {
+            v[kk] = xr[j];
+            float sq = __fmul_rn(v[kk].y, v[kk].y);
+            sq = __fmaf_rn(v[kk].x, v[kk].x, sq);
+            sq = __fmaf_rn(v[kk].z, v[kk].z, sq);
+            sq = __fmaf_rn(v[kk].w, v[kk].w, sq);
+            ss += sq;
+        }
+    }
+    ss = warp_reduce_sum(ss);
+    const float rr = rsqrtf(ss/ncols + a.eps) * 1.0f;
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+        const int j = lane + kk*WARP_SIZE;
+        if (live && j < ncols/4) {
+            float4 o = make_float4(v[kk].x*rr, v[kk].y*rr, v[kk].z*rr, v[kk].w*rr);
+            const float4 mw = ((const float4 *) a.w)[j];
+            o.x *= mw.x; o.y *= mw.y; o.z *= mw.z; o.w *= mw.w;
+            rows[wrow][4*j + 0] = o.x; rows[wrow][4*j + 1] = o.y; rows[wrow][4*j + 2] = o.z; rows[wrow][4*j + 3] = o.w;
+        }
+    }
+    __syncthreads();
+    if (!live) {
+        return;
+    }
+    const int half_dims = a.n_dims/2;
+    float * drow = a.dst + row*ncols;
+    for (int c = lane; c < ncols; c += WARP_SIZE) {
+        if (c < a.n_offs || c >= a.n_offs + a.n_dims) {
+            drow[c] = rows[wrow][c];
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < 2; ++q) {
+        const int jj = lane + q*WARP_SIZE;
+        if (jj >= half_dims) {
+            continue;
+        }
+        const float x0 = rows[wrow][a.n_offs + jj];
+        const float x1 = rows[wrow][a.n_offs + jj + half_dims];
+        float y0 = __fmaf_rn(x0, cs[q], -__fmul_rn(x1, sn[q]));
+        float y1 = __fmaf_rn(x1, cs[q],  __fmul_rn(x0, sn[q]));
+        asm volatile("" : "+v"(y0));
+        asm volatile("" : "+v"(y1));
+        drow[a.n_offs + jj]             = y0;
+        drow[a.n_offs + jj + half_dims] = y1;
+    }
+}
+
+int ggml_cuda_qsa_q_fused(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+    static const bool off = [] { const char * e = getenv("GGML_CUDA_QSA_Q_FUSE"); return e && atoi(e) == 0; }();
+    if (off) {
+        return 0;
+    }
+    // RMS_NORM MUL ROPE, views skipped
+    int idx[3];
+    int n = 0;
+    for (int j = i; j < cgraph->n_nodes && n < 3; ++j) {
+        if (j > i && attn_qk_is_view(cgraph->nodes[j])) {
+            continue;
+        }
+        idx[n++] = j;
+    }
+    if (n < 3) {
+        return 0;
+    }
+    ggml_tensor * const * nd = cgraph->nodes;
+    const ggml_tensor * rn = nd[idx[0]], * mu = nd[idx[1]], * ro = nd[idx[2]];
+    if (rn->op != GGML_OP_RMS_NORM || mu->op != GGML_OP_MUL || ro->op != GGML_OP_ROPE) {
+        return 0;
+    }
+    const ggml_tensor * x = rn->src[0];
+    const ggml_tensor * w = mu->src[0] == rn ? mu->src[1] : mu->src[0];
+    const int64_t ncols = rn->ne[0];
+    const bool ok =
+        ncols == 128 && x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && ((uintptr_t) x->data) % 16 == 0 &&
+        rn->type == GGML_TYPE_F32 && x->ne[3] == 1 &&
+        (mu->src[0] == rn || mu->src[1] == rn) && w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) &&
+        ggml_nelements(w) == ncols && w->ne[0] == ncols && ((uintptr_t) w->data) % 16 == 0 && ggml_are_same_shape(mu, rn) &&
+        attn_qk_base(ro->src[0]) == mu && ro->type == GGML_TYPE_F32 && ggml_is_contiguous(ro) && ro->ne[0] == ncols &&
+        ro->ne[3] == 1 && ggml_nelements(ro) == ggml_nelements(rn) && ro->src[2] == nullptr &&
+        ro->src[1]->type == GGML_TYPE_I32 && ro->src[1]->ne[0] == 4*ro->ne[2] &&
+        ggml_node_get_use_count(cgraph, idx[0]) == 1 && ggml_node_get_use_count(cgraph, idx[1]) == 1 &&
+        !(rn->flags & GGML_TENSOR_FLAG_OUTPUT) && !(mu->flags & GGML_TENSOR_FLAG_OUTPUT);
+    if (!ok) {
+        return 0;
+    }
+    const int32_t * op = (const int32_t *) ro->op_params;
+    const int mode = op[2];
+    if (!(mode & GGML_ROPE_TYPE_MROPE) || mode == GGML_ROPE_TYPE_VISION) {
+        return 0;
+    }
+    // the rope output must not lie over the norm input (the kernel reads a row's x while other blocks store theirs)
+    const char * x0 = (const char *) x->data, * r0 = (const char *) ro->data;
+    if (x0 < r0 + ggml_nbytes(ro) && r0 < x0 + ggml_nbytes(x) && x0 != r0) {
+        return 0;
+    }
+    qsa_q_args a = {};
+    a.x = (const float *) x->data; a.dst = (float *) ro->data; a.w = (const float *) w->data;
+    memcpy(&a.eps, rn->op_params, sizeof(float));
+    a.pos = (const int32_t *) ro->src[1]->data;
+    a.nrows = ggml_nrows(ro); a.n_heads = (int) ro->ne[1]; a.n_tok = (int) ro->ne[2]; a.ncols = (int) ncols;
+    a.n_dims = op[1];
+    a.n_offs = op[15];
+    const int n_ctx_orig = op[4];
+    float freq_base, beta_fast, beta_slow;
+    memcpy(&freq_base,     op + 5, sizeof(float));
+    memcpy(&a.freq_scale,  op + 6, sizeof(float));
+    memcpy(&a.ext_factor,  op + 7, sizeof(float));
+    memcpy(&a.attn_factor, op + 8, sizeof(float));
+    memcpy(&beta_fast,     op + 9, sizeof(float));
+    memcpy(&beta_slow,     op + 10, sizeof(float));
+    memcpy(&a.sec.v,       op + 11, sizeof(int)*4);
+    a.imrope = mode == GGML_ROPE_TYPE_IMROPE;
+    a.theta_scale = powf(freq_base, -2.0f/a.n_dims);
+    ggml_rope_yarn_corr_dims(a.n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, a.corr.v);
+    if (a.n_offs < 0 || a.n_offs + a.n_dims > ncols || a.n_dims % 2 != 0 || a.n_dims == 0 || a.ext_factor != 0.0f ||
+            (int64_t) a.n_heads*a.n_tok != a.nrows) {
+        return 0;
+    }
+    const int rows_per_block = 256 / WARP_SIZE;
+    qsa_q_norm_rope<<<(unsigned) ((a.nrows + rows_per_block - 1)/rows_per_block), 256, 0, ctx.stream()>>>(a);
+    CUDA_CHECK(cudaGetLastError());
+    return idx[2] - i;
 }

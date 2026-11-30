@@ -17,3 +17,6 @@ int ggml_cuda_attn_qk_fused(ggml_backend_cuda_context & ctx, const ggml_cgraph *
 
 // qwen4exp pooled-key update chain GET_ROWS_MEAN RMS_NORM MUL ROPE SET_ROWS in one kernel; returns the nodes to skip
 int ggml_cuda_qsa_pool_fused(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+
+// qwen4exp indexer query chain RMS_NORM MUL ROPE (multi, f32) in one kernel; returns the nodes to skip
+int ggml_cuda_qsa_q_fused(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);

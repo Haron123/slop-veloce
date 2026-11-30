@@ -7466,6 +7466,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // qwen4exp indexer query: norm + rope in one kernel
+    if (node->op == GGML_OP_RMS_NORM && node->ne[0] == 128) {
+        const int n = ggml_cuda_qsa_q_fused(*cuda_ctx, cgraph, i);
+        if (n > 0) {
+            return n;
+        }
+    }
+
     // qwen4exp pooled-key update: block mean + norm + rope + cache row in one kernel
     if (node->op == GGML_OP_GET_ROWS_MEAN) {
         const int n = ggml_cuda_qsa_pool_fused(*cuda_ctx, cgraph, i);
