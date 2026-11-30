@@ -7466,6 +7466,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    // qwen4exp pooled-key update: block mean + norm + rope + cache row in one kernel
+    if (node->op == GGML_OP_GET_ROWS_MEAN) {
+        const int n = ggml_cuda_qsa_pool_fused(*cuda_ctx, cgraph, i);
+        if (n > 0) {
+            return n;
+        }
+    }
+
     // decode attention q/k chain: q/k norm + rope + k/v cache rows in one kernel
     if (node->op == GGML_OP_RMS_NORM && node->ne[0] == 256) {
         const int n = ggml_cuda_attn_qk_fused(*cuda_ctx, cgraph, i, [](ggml_backend_cuda_context & ctx, ggml_tensor * t) {

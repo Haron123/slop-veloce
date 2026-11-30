@@ -14,3 +14,6 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx, ggml_
 // (the k / v projections between the q rope and the k norm go through compute_middle first)
 int ggml_cuda_attn_qk_fused(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i,
                             bool (*compute_middle)(ggml_backend_cuda_context & ctx, ggml_tensor * t));
+
+// qwen4exp pooled-key update chain GET_ROWS_MEAN RMS_NORM MUL ROPE SET_ROWS in one kernel; returns the nodes to skip
+int ggml_cuda_qsa_pool_fused(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
