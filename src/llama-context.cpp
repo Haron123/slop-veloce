@@ -3386,12 +3386,47 @@ public:
             }
         }
         uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(pin.get());
+        // all bytes into the staging first, on several threads (one thread copied ~6 GB/s: 18 ms for a 113 MiB recurrent
+        // state), then the uploads, largest first: a backend that still takes some tensor with a blocking set (it waits
+        // for the uploads before it) then waits once instead of between every pair of tensors. With the async split sets
+        // of the meta backend (GGML_META_ASYNC_SPLIT_SET) an agent turn's checkpoint restore went ~36 -> ~16 ms
+        // LLAMA_STATE_LOAD_THREADS=N (default 4; 1 = one thread)
+        static const int n_thr = [] { const char * e = getenv("LLAMA_STATE_LOAD_THREADS"); return std::max(1, e ? atoi(e) : 4); }();
+        std::vector<size_t> offs(rinfos.size());
         size_t off = 0;
-        for (const auto & r : rinfos) {
+        for (size_t k = 0; k < rinfos.size(); ++k) {
+            offs[k] = off;
+            off += GGML_PAD(rinfos[k].size, 256);
+        }
+        {
+            const size_t per = (total + n_thr - 1)/n_thr;
+            auto copy_range = [&](size_t lo, size_t hi) {
+                // the bytes [lo, hi) of the staging, whatever tensors they belong to
+                for (size_t k = 0; k < rinfos.size(); ++k) {
+                    const size_t a = std::max(lo, offs[k]), b = std::min(hi, offs[k] + rinfos[k].size);
+                    if (a < b) {
+                        memcpy(base + a, rinfos[k].ptr + (a - offs[k]), b - a);
+                    }
+                }
+            };
+            std::vector<std::thread> workers;
+            for (int t = 1; t < n_thr; ++t) {
+                workers.emplace_back(copy_range, t*per, std::min(total, (t + 1)*per));
+            }
+            copy_range(0, std::min(total, per));
+            for (auto & w : workers) {
+                w.join();
+            }
+        }
+        std::vector<size_t> order(rinfos.size());
+        for (size_t k = 0; k < order.size(); ++k) {
+            order[k] = k;
+        }
+        std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) { return rinfos[x].size > rinfos[y].size; });
+        for (const size_t k : order) {
+            const auto & r = rinfos[k];
             ggml_backend_t be = lctx->state_async_backend(ggml_backend_buffer_get_type(r.tensor->buffer));
-            memcpy(base + off, r.ptr, r.size);
-            ggml_backend_tensor_set_async(be, r.tensor, base + off, r.offset, r.size);
-            off += GGML_PAD(r.size, 256);
+            ggml_backend_tensor_set_async(be, r.tensor, base + offs[k], r.offset, r.size);
         }
         lctx->synchronize();
         return true;

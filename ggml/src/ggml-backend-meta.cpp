@@ -2429,9 +2429,74 @@ static bool ggml_backend_meta_async_copy_ok(const ggml_tensor * tensor, size_t o
     return axis_ok && split_state.n_segments == 1 && split_state.nr[0] == 1;
 }
 
+// a split in several regions per row (nr > 1, several segments; -sm tensor recurrent states: conv nr 5, ssm nr 3), or a
+// row range: the copy list of the blocking ggml_backend_meta_buffer_set_tensor, issued as async 2D copies on each device.
+// The blocking set ran them one device and region after the other (a 113 MiB state restore: ~18 ms of uploads).
+// GGML_META_ASYNC_SPLIT_SET=0: the blocking set as before
+static bool ggml_backend_meta_set_tensor_async_split(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    static const bool on = [] { const char * e = getenv("GGML_META_ASYNC_SPLIT_SET"); return !e || atoi(e) != 0; }();
+    if (!on || !ggml_is_contiguous(tensor) || tensor->ne[3] != 1) {
+        return false;
+    }
+    const ggml_backend_meta_split_state split_state = ggml_backend_meta_get_split_state(tensor, /*assume_sync =*/ false);
+    const bool ax0 = split_state.axis == GGML_BACKEND_SPLIT_AXIS_0;
+    const bool ax1 = split_state.axis == GGML_BACKEND_SPLIT_AXIS_1;
+    if ((!ax0 && !ax1) || split_state.nr[0] == 0 || (ax0 && tensor->ne[2] != 1)) {
+        return false;
+    }
+    const size_t n_bufs     = ggml_backend_meta_n_backends(backend);
+    const size_t row_stride = tensor->nb[ax0 ? 1 : 2];
+    if (offset % row_stride != 0 || size % row_stride != 0) {
+        return false;
+    }
+    const int64_t row_start = offset / row_stride;
+    const int64_t row_count = size   / row_stride;
+    if (row_start + row_count > tensor->ne[ax0 ? 1 : 2]) {
+        return false;
+    }
+    const int64_t blck_size = ggml_blck_size(tensor->type);
+    struct copy_op { size_t src_off, dst_off, nbytes; };
+    std::vector<std::vector<copy_op>> ops(n_bufs);
+    std::vector<size_t> simple_offsets(n_bufs, 0);
+    size_t offset_data = 0;
+    for (size_t sg = 0; sg < split_state.n_segments; sg++) {
+        for (size_t r = 0; r < split_state.nr[sg]; r++) {
+            for (size_t j = 0; j < n_bufs; j++) {
+                ggml_tensor * simple_tensor = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+                const int64_t ne = split_state.ne[sg*n_bufs + j];
+                if (ax0 && ne % blck_size != 0) {
+                    return false;
+                }
+                const size_t nbytes = ax0 ? ne/blck_size * tensor->nb[0] : ne * tensor->nb[1];
+                ops[j].push_back({offset_data, simple_offsets[j] + row_start * simple_tensor->nb[ax0 ? 1 : 2], nbytes});
+                offset_data       += nbytes;
+                simple_offsets[j] += nbytes;
+            }
+        }
+    }
+    if (offset_data*row_count != size) {
+        return false;
+    }
+    for (size_t j = 0; j < n_bufs; j++) {
+        ggml_backend_t simple_backend = ggml_backend_meta_simple_backend(backend, j);
+        ggml_tensor *  simple_tensor  = ggml_backend_meta_buffer_simple_tensor(tensor, j);
+        for (const copy_op & o : ops[j]) {
+            if (o.nbytes == 0) {
+                continue;
+            }
+            ggml_backend_tensor_set_2d_async(simple_backend, simple_tensor, (const char *) data + o.src_off, o.dst_off, o.nbytes,
+                row_count, simple_tensor->nb[ax0 ? 1 : 2], tensor->nb[ax0 ? 1 : 2]);
+        }
+    }
+    return true;
+}
+
 static void ggml_backend_meta_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     if (size == 0) {
         return; // (empty views have no split state)
+    }
+    if (!ggml_backend_meta_async_copy_ok(tensor, offset) && ggml_backend_meta_set_tensor_async_split(backend, tensor, data, offset, size)) {
+        return;
     }
     if (!ggml_backend_meta_async_copy_ok(tensor, offset)) {
         static const bool dbg = getenv("GGML_META_SYNC_DEBUG") != nullptr;
