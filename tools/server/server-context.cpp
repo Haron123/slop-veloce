@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <future>
 #include <cinttypes>
 #include <exception>
 #include <memory>
@@ -908,6 +909,10 @@ public:
     }
 
     ~server_context_impl() {
+        // the PLE prefetch reads the model's table tensor: done before the model goes
+        if (ple_next_job.valid()) {
+            ple_next_job.wait();
+        }
         if (!sleeping) {
             // destroy() is already called when entering sleeping state
             // we don't call it again here to avoid double free
@@ -2381,6 +2386,32 @@ private:
         }
     }
 
+    // a long prompt goes in batches of n_batch; llama_decode prefetches the PLE table rows of a batch's later ubatches,
+    // this asks for the next batch's first ubatch, in the background while the current batch runs. LLAMA_PLE_NEXT_PREFETCH=0: off
+    std::future<void> ple_next_job;
+    void ple_prefetch_next(const server_slot & slot, const server_tokens & toks, int32_t n_ubatch) {
+        static const bool on = [] { const char * e = getenv("LLAMA_PLE_NEXT_PREFETCH"); return !e || atoi(e) != 0; }();
+        const int64_t start = slot.prompt.n_tokens();
+        const int64_t total = slot.task->n_tokens();
+        if (!on || start >= total || n_ubatch <= 0) {
+            return;
+        }
+        const int64_t n_new = std::min<int64_t>(n_ubatch, total - start);
+        const int64_t k     = std::min<int64_t>(start, 8); // predecessors for the n-grams
+        auto win = std::make_shared<std::vector<llama_token>>();
+        win->reserve(k + n_new);
+        for (int64_t i = start - k; i < start + n_new; ++i) {
+            win->push_back(toks[i]);
+        }
+        if (ple_next_job.valid()) {
+            ple_next_job.wait();
+        }
+        const llama_model * mdl = llama_get_model(ctx_tgt);
+        ple_next_job = std::async(std::launch::async, [mdl, win, n_new]() {
+            llama_model_ple_prefetch(mdl, win->data(), (int32_t) win->size(), (int32_t) n_new);
+        });
+    }
+
     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
         const int id_task = slot.task->id;
 
@@ -3765,6 +3796,8 @@ private:
                             }
                         }
                     }
+
+                    ple_prefetch_next(slot, input_tokens, n_ubatch);
 
                     // the number of tokens added to the batch for the current slot
                     const auto n_tokens_cur = batch.size() - n_tokens_prev;
