@@ -13025,6 +13025,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             test_cases.emplace_back(new test_mul_mat(t, GGML_TYPE_F32, mk.first, 3, mk.second, {1, 1}, {1, 1}));
         }
     }
+    // and its routed FFN per GPU (expert FFN 640 split in two) at the 3-token MTP verify, each gate/up type with its down
+    for (auto p : std::vector<std::array<ggml_type, 2>>{{GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL}, {GGML_TYPE_IQ2_S, GGML_TYPE_Q2_0},
+            {GGML_TYPE_IQ2_XS, GGML_TYPE_Q2_0}, {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ4_NL}, {GGML_TYPE_IQ3_XXS, GGML_TYPE_Q2_0}}) {
+        test_cases.emplace_back(new test_moe_glu_pair(p[0], p[1], 2560, 320, 2560, 3, 512, 10, INFINITY));
+    }
 
     // Qwen3.8 Flash-Next router (bf16 2560 x 512, softmax top 10), one token
     test_cases.emplace_back(new test_topk_moe({512, 1, 1, 1}, 10, true, false, GATING_FUNC_SOFTMAX, 0.0f, 2560));

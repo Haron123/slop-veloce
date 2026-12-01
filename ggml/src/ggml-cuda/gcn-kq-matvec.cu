@@ -34,7 +34,7 @@ static __device__ __forceinline__ void kqmv_load16_a2(const char * p, int * out)
 
 // raw words of one item, loaded ahead of the math so a lane keeps several items in flight (q6_K / iq4_xs)
 struct kqmv_raw {
-    int w[14];
+    int w[13];
 };
 
 // the dwords around 16 bytes at a 2-byte aligned address, joined by kqmv_join16
@@ -63,12 +63,11 @@ static __device__ __forceinline__ void kqmv_load(const char * __restrict__ row, 
         const char * b = row + sb*(int) sizeof(block_q6_K);
         kqmv_ld5(b + 64*n + 16*c, r.w);
         kqmv_ld5(b + 128 + 32*n + 16*(c & 1), r.w + 5);
-        // scales[8n .. 8n+7] and d: 10 bytes at b + 192 + 8n (2-byte aligned) in 3 dwords + the d word
-        const uint32_t * a = (const uint32_t *) ((uintptr_t) (b + 192 + 8*n) & ~(uintptr_t) 3);
-        r.w[10] = (int) a[0];
-        r.w[11] = (int) a[1];
-        r.w[12] = (int) a[2];
-        r.w[13] = (int) *(const unsigned short *) (b + 208);
+        // only the item's two scales (scales[8n + c] of run A, scales[8n + 4 + c] of run B) as sign-extended bytes and d:
+        // 3 registers instead of the 4 words around all 8 scales (with 1-item prefetch: 80 VGPRs, 3 waves per SIMD)
+        r.w[10] = (int) *(const int8_t *) (b + 192 + 8*n + c);
+        r.w[11] = (int) *(const int8_t *) (b + 196 + 8*n + c);
+        r.w[12] = (int) *(const unsigned short *) (b + 208);
     } else {
         static_assert(type == GGML_TYPE_IQ4_XS, "unsupported type");
         const int ib = it & 7;
@@ -98,17 +97,9 @@ static __device__ __forceinline__ void kqmv_unpack(const char * __restrict__ row
             r.qa[i] = ( ql[i]       & 0x0F0F0F0F) | (((qh[i] >> shl) & 0x03030303) << 4);
             r.qb[i] = ((ql[i] >> 4) & 0x0F0F0F0F) | (((qh[i] >> shh) & 0x03030303) << 4);
         }
-        // byte k of the 8 scales of half n sits at byte offset off + k of the 3 dwords
-        const int off = (int) ((uintptr_t) (b + 192 + 8*n) & 3);
-        const auto sc8 = [&](const int k) {
-            const int pos = off + k;
-            const uint32_t w = (uint32_t) (pos < 4 ? raw.w[10] : pos < 8 ? raw.w[11] : raw.w[12]);
-            return (int) (int8_t) (w >> (8*(pos & 3)));
-        };
-        const float d = __half2float(__ushort_as_half((unsigned short) raw.w[13]));
-        const int is = c & 1;
-        r.fa = d*sc8((c < 2 ? 0 : 2) + is);
-        r.fb = d*sc8((c < 2 ? 4 : 6) + is);
+        const float d = __half2float(__ushort_as_half((unsigned short) raw.w[12]));
+        r.fa = d*raw.w[10];
+        r.fb = d*raw.w[11];
         r.ma = 32.0f*r.fa;
         r.mb = 32.0f*r.fb;
         r.ra = sb*16 + 8*n + c;
@@ -257,6 +248,11 @@ static __device__ __forceinline__ void kqmv_decode(const char * __restrict__ row
 #ifndef KQMV_PF
 #define KQMV_PF 2
 #endif
+// q6_K: 1 (its raw item is 13 registers; 2 items ahead took 135 VGPRs = 1 wave per SIMD: 3-token 5120 x 2560 41.7 us,
+// 1 ahead 28.8 us)
+#ifndef KQMV_PF_Q6K
+#define KQMV_PF_Q6K 1
+#endif
 
 template <ggml_type type, int NT, int LPR>
 __launch_bounds__(256)
@@ -277,7 +273,7 @@ static __global__ void gcn_kq_mv(const char * __restrict__ W, const block_q8_1 *
     // GGML_CUDA_KQMV_EARLY (q6_K / iq4_xs, default on): the first row group's first PF items are requested before the
     // activation staging and its barrier, so the weight stream starts at once (the same items, the same arithmetic)
     constexpr bool EARLY_T = type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ4_XS;
-    constexpr int PF0 = KQMV_PF;
+    constexpr int PF0 = type == GGML_TYPE_Q6_K ? KQMV_PF_Q6K : KQMV_PF;
     kqmv_raw early[EARLY_T ? PF0 : 1];
     const int row_e = (blockIdx.x*RG)*(256/LPR) + threadIdx.x / LPR;
     const bool early_on = EARLY_T && (swz & 2) && row_e < M;
@@ -358,7 +354,7 @@ static __global__ void gcn_kq_mv(const char * __restrict__ W, const block_q8_1 *
         if constexpr (type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ4_XS) {
             // the next PF items of the lane are loaded while the current PF are decoded (the same items in the same
             // order as the plain loop, so the same sums)
-            constexpr int PF = KQMV_PF;
+            constexpr int PF = type == GGML_TYPE_Q6_K ? KQMV_PF_Q6K : KQMV_PF;
             kqmv_raw cur[PF];
             if (g == 0 && early_on) {
 #pragma unroll
