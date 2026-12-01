@@ -66,6 +66,25 @@ static __device__ __forceinline__ int ggml_cuda_ar_signal_get(const int * p) {
     return *(const volatile int *)p;
 }
 
+// Bounded peer waits: every spin on the other GPU's flag checks the clock every 64 polls and traps after ~5 s
+// (s_memrealtime runs at 100 MHz; GGML_CUDA_AR_TIMEOUT_S is not read on the device, so the bound is fixed here). A
+// missing peer then ends the process with a GPU queue error instead of a kernel that never finishes: on 2026-11-30 a
+// never-ending kernel on GPU 0 starved the display server's ring, the reset failed and the machine froze. Legit waits
+// in a step are microseconds to milliseconds; the amdgpu compute timeout is 60 s.
+struct ggml_cuda_ar_wait_guard {
+#ifdef GGML_USE_HIP
+    unsigned long long t0 = __builtin_amdgcn_s_memrealtime();
+    unsigned int       n  = 0;
+    __device__ __forceinline__ void tick() {
+        if ((++n & 63u) == 0 && __builtin_amdgcn_s_memrealtime() - t0 > 500000000ull) {
+            __builtin_trap();
+        }
+    }
+#else
+    __device__ __forceinline__ void tick() {}
+#endif
+};
+
 // Byte spacing between adjacent arrival ints.  64 bytes (one cache line)
 // ensures each GPU/block's arrival slot lives on its own line, preventing
 // false-sharing stalls on the polling GPU.
@@ -161,7 +180,9 @@ static __global__ void ggml_cuda_ar_kernel(
         ggml_cuda_ar_signal_set(my_slot, token);
         __threadfence_system(); // make our signal visible system-wide
 
+        ggml_cuda_ar_wait_guard wg;
         while (ggml_cuda_ar_signal_get(other_slot) != token) {
+            wg.tick();
 #ifdef GGML_USE_HIP
             // Equals ~100ns at 2500 MHz (sleeps for n * [1,64] clock cycles)
             __builtin_amdgcn_s_sleep(4);
@@ -248,7 +269,9 @@ static __global__ void ggml_cuda_ar_wide_kernel(
     };
     auto read_round = [&](int r) {
         if (tid == 0) {
+            ggml_cuda_ar_wait_guard wg;
             while (ggml_cuda_ar_signal_get(arrival_other + (r*gridDim.x + bid)*ARRIVAL_INTS) - token < 0) {
+                wg.tick();
 #ifdef GGML_USE_HIP
                 __builtin_amdgcn_s_sleep(4);
 #elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
@@ -343,7 +366,9 @@ static __global__ void ggml_cuda_ar_p2p_kernel(
     if (tid == 0) {
         ggml_cuda_ar_signal_set(flag_peer + bid*ARRIVAL_INTS, token);
         __threadfence_system();
+        ggml_cuda_ar_wait_guard wg;
         while (ggml_cuda_ar_signal_get(flag_mine + bid*ARRIVAL_INTS) - token < 0) {
+            wg.tick();
 #ifdef GGML_USE_HIP
             __builtin_amdgcn_s_sleep(1);
 #elif __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
@@ -425,7 +450,9 @@ static __global__ void ggml_cuda_ar_chain_kernel(
 #ifdef GGML_USE_HIP
         const unsigned long long w0 = wait_stats ? __builtin_amdgcn_s_memrealtime() : 0;
 #endif
+        ggml_cuda_ar_wait_guard wg;
         while (ggml_cuda_ar_signal_get(flag_mine + bid*ARRIVAL_INTS) - token < 0) {
+            wg.tick();
             if (spin == 0) {
 #ifdef GGML_USE_HIP
                 __builtin_amdgcn_s_sleep(1);
@@ -1441,6 +1468,14 @@ void ggml_cuda_ar_chain_launch(ggml_cuda_ar_pipeline * p, int rank, ggml_tensor 
     static const int spin = (int) ggml_cuda_ar_env_u64("GGML_CUDA_AR_CHAIN_SPIN", 0);
     static const int wait_stats = (int) ggml_cuda_ar_env_u64("GGML_CUDA_AR_WAIT_STATS", 0);
     const int peer = 1 - rank;
+    // GGML_CUDA_AR_TEST_SKIP=N (test only): rank 1 skips its N-th chain AllReduce, so rank 0's wait never ends and the
+    // bounded wait must end the process (ggml_cuda_ar_wait_guard)
+    static const uint64_t test_skip = ggml_cuda_ar_env_u64("GGML_CUDA_AR_TEST_SKIP", 0);
+    static uint64_t n_launch[2] = {0, 0};
+    if (test_skip && ++n_launch[rank & 1] == test_skip && rank == 1) {
+        GGML_LOG_WARN("%s: GGML_CUDA_AR_TEST_SKIP: rank 1 skips AllReduce %llu\n", __func__, (unsigned long long) test_skip);
+        return;
+    }
     ggml_cuda_ar_chain_kernel<<<blocks, 256, 0, stream>>>((float *) t->data, (float *) p->chain_inbox[peer],
         (const float *) p->chain_inbox[rank], (int) ggml_nelements(t), p->chain_flag[peer], p->chain_flag[rank],
         p->chain_seq[rank], GGML_CUDA_AR_CHAIN_HALF_BYTES/sizeof(float), spin, wait_stats);
