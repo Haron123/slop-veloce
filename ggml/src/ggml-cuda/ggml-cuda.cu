@@ -7346,6 +7346,56 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     ggml_tensor * node = cgraph->nodes[i];
 
+    // a deferred zero FILL (below) whose SET_ROWS runs unfused after all: fill it first
+    if (node->op == GGML_OP_SET_ROWS && !cuda_ctx->deferred_fills.empty()) {
+        auto & df = cuda_ctx->deferred_fills;
+        const auto it = std::find(df.begin(), df.end(), node->src[0]);
+        if (it != df.end()) {
+            GGML_ASSERT(ggml_cuda_compute_forward(*cuda_ctx, const_cast<ggml_tensor *>(*it)));
+            df.erase(it);
+        }
+    }
+    // qwen4exp QSA mask: SET_ROWS(FILL(mask, -inf), FILL(zeros, 0), CONT(top_k)) -> ADD(mask). The fused chain (sparse
+    // decode row list, the one-kernel mask, the prefill mask+attention) never reads the zeros, so their FILL is deferred
+    // and only runs if that SET_ROWS is computed unfused (GGML_CUDA_QSA_ZERO_FILL_DEFER=0: off). Bit-identical.
+    if (node->op == GGML_OP_FILL && node->type == GGML_TYPE_F32 && ggml_get_op_params_f32(node, 0) == 0.0f &&
+            ggml_node_get_use_count(cgraph, i) == 1 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        static const bool defer_on = [] { const char * e = getenv("GGML_CUDA_QSA_ZERO_FILL_DEFER"); return !e || atoi(e) != 0; }();
+        const auto base = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
+        int j_sr = -1;
+        for (int j = i + 1; defer_on && j < std::min(cgraph->n_nodes, i + 256) && j_sr < 0; ++j) {
+            j_sr = cgraph->nodes[j]->op == GGML_OP_SET_ROWS && cgraph->nodes[j]->src[0] == node ? j : -1;
+        }
+        bool ok = j_sr > 0;
+        // the chain's CONT: the compute node two before the SET_ROWS (views skipped), behind the FILL(-inf)
+        int j_ct = j_sr;
+        for (int n_back = 0; ok && n_back < 2; ++n_back) {
+            do {
+                --j_ct;
+            } while (j_ct > i && ggml_cuda_hc_is_view_op(cgraph->nodes[j_ct]));
+            ok = j_ct > i;
+        }
+        ggml_cuda_qsa_chain c;
+        ok = ok && ggml_cuda_hc_qsa_chain_match(cgraph, j_ct, c) && c.idx[2] == j_sr;
+        // no other reader of the zeros or a view of them
+        for (int u = i + 1; ok && u < cgraph->n_nodes; ++u) {
+            const ggml_tensor * t = cgraph->nodes[u];
+            if (u == j_sr || ggml_cuda_hc_is_view_op(t)) {
+                continue;
+            }
+            for (int q = 0; q < GGML_MAX_SRC; ++q) {
+                if (t->src[q] && base(t->src[q]) == node) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (ok) {
+            cuda_ctx->deferred_fills.push_back(node);
+            return GGML_CUDA_FUSED_SELF;
+        }
+    }
+
     // qwen4exp decode: the pooled-key GET_ROWS feeds only the score MUL_MAT, which then reads the cache rows itself
     // (GGML_CUDA_QSA_SCORE_FUSE=0: off)
     if (node->op == GGML_OP_GET_ROWS && ggml_node_get_use_count(cgraph, i) == 1 && !(node->flags & GGML_TENSOR_FLAG_OUTPUT)) {
@@ -9321,6 +9371,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             cuda_ctx->hcp_shexp_node  = nullptr;
             cuda_ctx->hcp_done.clear();
             cuda_ctx->early_done.clear();
+            cuda_ctx->deferred_fills.clear();
             cuda_ctx->conv_state_rows.clear();
             cuda_ctx->gdn_state_rows.clear();
             {

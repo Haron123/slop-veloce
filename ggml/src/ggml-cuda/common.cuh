@@ -1496,6 +1496,7 @@ struct ggml_backend_cuda_context {
     const ggml_tensor * hcp_shexp_node  = nullptr; // likewise the shared expert run (GGML_CUDA_HC_PERSIST=4)
     std::vector<std::pair<const ggml_tensor *, int>> hcp_done; // (first node, length) computed early by a persistent kernel
     std::vector<const ggml_tensor *> early_done; // nodes computed early by a fused launch (multi-matrix gemv1)
+    std::vector<const ggml_tensor *> deferred_fills; // FILL(0) nodes only a QSA mask chain may read: run if it runs unfused
 
     // decode: the routed experts' weighted reduction left to the shared expert's down kernel (ggml_cuda_shexp_dec), which
     // forms the sum while adding it: the reduction's output dst is never written
