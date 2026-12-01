@@ -10,6 +10,7 @@
 //   global store drains all loads (s_waitcnt vmcnt(0)); so block syncs are LDS-only, the barrier runs on the scalar
 //   memory path, and the HC up weights stream across the barrier.
 // Weights are read in their raw q8_0 layout as dword-aligned block pairs (68 B): K groups start at even q8 blocks.
+#include "gdn-gnorm.cuh"
 #include "fattn-sparse-gcn.cuh"
 #include "mmvq.cuh"
 #include "hc-persist.cuh"
@@ -1880,25 +1881,13 @@ static __global__ void __launch_bounds__(128) hc_gdn_gated_norm(const float * __
         const int64_t sx2, const int64_t sz2, const float eps) {
     const int h = blockIdx.x % H, t = blockIdx.x / H, k = threadIdx.x;
     const float v = x[t*sx2 + h*sx1 + k];
-    constexpr int NW = 128/WARP_SIZE;    // WARP_SIZE is the ggml logical warp (32), not the GCN wave
-    __shared__ float red[NW];
-    float ss = warp_reduce_sum(v*v);
-    if (k % WARP_SIZE == 0) { red[k / WARP_SIZE] = ss; }
+    static_assert(WARP_SIZE == 32, "gdn_gn_sumsq32 reduces 32-lane groups");  // the ggml logical warp, not the GCN wave
+    __shared__ float red[4];
+    const float ss = gdn_gn_sumsq32(v);
+    if (k % 32 == 0) { red[k / 32] = ss; }
     __syncthreads();
-    ss = 0.0f;
-#pragma unroll
-    for (int q = 0; q < NW; ++q) { ss += red[q]; }
-    const float zz = z[t*sz2 + h*128 + k];
-    const float o = (v*rsqrtf(ss/128.0f + eps))*w[k]*(1.0f/(1.0f + expf(-zz)));
-    y[(int64_t) t*H*128 + h*128 + k] = o;
-    if (yq) {
-        const float amax = warp_reduce_max<QK8_1>(fabsf(o));
-        const float sum  = warp_reduce_sum<QK8_1>(o);
-        const float d = amax/127.0f;
-        block_q8_1 & b = yq[((int64_t) t*H*128 + h*128 + k)/QK8_1];
-        b.qs[k % QK8_1] = amax == 0.0f ? 0 : (int8_t) roundf(o/d);
-        if (k % QK8_1 == 0) { b.ds = make_half2(d, sum); }
-    }
+    const float o = gdn_gn_value(v, red[0], red[1], red[2], red[3], eps, w[k], z[t*sz2 + h*128 + k]);
+    gdn_gn_store(o, y, yq, (int64_t) t*H*128 + h*128 + k, k);
 }
 
 int ggml_cuda_hc_gdn_gated_norm_match(const ggml_cgraph * cgraph, int i, int * mm_idx, int * z_mm) {
@@ -1951,6 +1940,24 @@ int ggml_cuda_hc_gdn_gated_norm_match(const ggml_cgraph * cgraph, int i, int * m
     return 5 + o;
 }
 
+block_q8_1 * ggml_cuda_hc_gdn_gnorm_q8(ggml_backend_cuda_context & ctx, const ggml_tensor * y) {
+    static const bool no_q8 = [] { const char * v = getenv("GGML_CUDA_GDN_GNORM_Q8"); return v && atoi(v) == 0; }();
+    if (y == nullptr || no_q8) {
+        return nullptr;
+    }
+    const int64_t K = y->ne[0];
+    const size_t nbytes = (size_t) y->ne[1]*K/QK8_1*sizeof(block_q8_1);
+    ctx.q8_cache.push_back({ ggml_cuda_q8_cache_key(y), (int) GGML_TYPE_Q8_0, { K, y->ne[1], 1, 1 },
+                             std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), nbytes) });
+    return (block_q8_1 *) ctx.q8_cache.back().buf->get();
+}
+
+void ggml_cuda_hc_gdn_gated_norm_raw(cudaStream_t stream, const float * x, const float * w, const float * z, float * y,
+        block_q8_1 * yq, int H, int T, int64_t sx1, int64_t sx2, float eps) {
+    hc_gdn_gated_norm<<<H*T, 128, 0, stream>>>(x, w, z, y, yq, H, sx1, sx2, (int64_t) H*128, eps);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void ggml_cuda_hc_gdn_gated_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int mm_idx, int o) {
     ggml_tensor * const * nd = cgraph->nodes + i;
     const ggml_tensor * rn = nd[0], * mw = nd[1], * z = nd[2 + o]->src[0];
@@ -1958,19 +1965,9 @@ void ggml_cuda_hc_gdn_gated_norm(ggml_backend_cuda_context & ctx, const ggml_cgr
     float eps;
     memcpy(&eps, rn->op_params, sizeof(float));
     const int H = (int) x->ne[1], T = (int) x->ne[2];
-    block_q8_1 * yq = nullptr;
-    static const bool no_q8 = [] { const char * v = getenv("GGML_CUDA_GDN_GNORM_Q8"); return v && atoi(v) == 0; }();
-    if (mm_idx >= 0 && !no_q8) {
-        const ggml_tensor * y = cgraph->nodes[mm_idx]->src[1];
-        const int64_t K = y->ne[0];
-        const size_t nbytes = (size_t) y->ne[1]*K/QK8_1*sizeof(block_q8_1);
-        ctx.q8_cache.push_back({ ggml_cuda_q8_cache_key(y), (int) GGML_TYPE_Q8_0, { K, y->ne[1], 1, 1 },
-                                 std::make_unique<ggml_cuda_pool_alloc<char>>(ctx.pool(), nbytes) });
-        yq = (block_q8_1 *) ctx.q8_cache.back().buf->get();
-    }
-    hc_gdn_gated_norm<<<H*T, 128, 0, ctx.stream()>>>((const float *) x->data, (const float *) w->data, (const float *) z->data,
-        (float *) nd[4 + o]->data, yq, H, x->nb[1]/sizeof(float), x->nb[2]/sizeof(float), (int64_t) H*128, eps);
-    CUDA_CHECK(cudaGetLastError());
+    block_q8_1 * yq = ggml_cuda_hc_gdn_gnorm_q8(ctx, mm_idx >= 0 ? cgraph->nodes[mm_idx]->src[1] : nullptr);
+    ggml_cuda_hc_gdn_gated_norm_raw(ctx.stream(), (const float *) x->data, (const float *) w->data, (const float *) z->data,
+        (float *) nd[4 + o]->data, yq, H, T, x->nb[1]/sizeof(float), x->nb[2]/sizeof(float), eps);
 }
 
 // attention output gate at decode: y = attn * sigmoid(gate), gate read through its strided view of the q projection, and

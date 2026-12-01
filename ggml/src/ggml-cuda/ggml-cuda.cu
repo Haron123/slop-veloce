@@ -7260,6 +7260,83 @@ static int ggml_cuda_try_fuse_kqmv1_glu(ggml_backend_cuda_context * cuda_ctx, gg
     return ggml_cuda_gcn_kq_matvec_glu(*cuda_ctx, up->src[0], gate->src[0], up->src[1], glu, limit) ? 2 : 0;
 }
 
+// GDN gated norm as the delta-net kernel's epilogue (GGML_CUDA_GDN_GN_FUSE, default 1; bit-identical: the same
+// operations as hc_gdn_gated_norm, gdn-gnorm.cuh). At the GATED_DELTA_NET node: past views and the state-snapshot
+// copies, the next node must be the gated norm (ggml_cuda_hc_gdn_gated_norm_match, z computed earlier) reading this
+// node's output. The norm's output then gets written while other heads' delta-net blocks still run: it may not overlap
+// the delta net's inputs, the copies, or its output except as the exact in-place alias of x.
+static void ggml_cuda_gdn_gnorm_lookahead(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i) {
+    static const bool on = [] { const char * e = getenv("GGML_CUDA_GDN_GN_FUSE"); return !e || atoi(e) != 0; }();
+    const ggml_tensor * gdn = cgraph->nodes[i];
+    if (!on || gdn->type != GGML_TYPE_F32 || gdn->src[2] == nullptr || gdn->src[3] == nullptr) {
+        return;
+    }
+    const ggml_tensor * v = gdn->src[2];
+    const int64_t S_v = v->ne[0], H = v->ne[1], T = v->ne[2];
+    if (S_v != 128 || v->ne[3] != 1 || T > 4 || H > 256 || gdn->src[3]->ne[0] == S_v /* KDA */) {
+        return;
+    }
+    const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+        if (a == nullptr || b == nullptr || a->data == nullptr || b->data == nullptr) {
+            return false;
+        }
+        const char * a0 = (const char *) a->data, * b0 = (const char *) b->data;
+        return a0 < b0 + ggml_nbytes(b) && b0 < a0 + ggml_nbytes(a);
+    };
+    std::vector<const ggml_tensor *> between;
+    int j = i + 1;
+    for (; j < cgraph->n_nodes && j <= i + 16; ++j) {
+        const ggml_tensor * t = cgraph->nodes[j];
+        if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE ||
+                t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_NONE) {
+            continue;
+        }
+        if (t->op == GGML_OP_CPY && (t->src[0] == gdn || t->src[0]->view_src == gdn)) {
+            between.push_back(t);
+            continue;
+        }
+        break;
+    }
+    if (j >= cgraph->n_nodes || cgraph->nodes[j]->op != GGML_OP_RMS_NORM) {
+        return;
+    }
+    const ggml_tensor * rn = cgraph->nodes[j];
+    const ggml_tensor * x  = rn->src[0];
+    if (x->view_src != gdn || x->data != gdn->data || x->ne[0] != 128 || x->ne[1] != H || x->ne[2] != T ||
+            x->nb[1] != 128*sizeof(float) || x->nb[2] != (size_t) H*128*sizeof(float)) {
+        return;
+    }
+    int mm_idx = -1, z_mm = -1;
+    if (ggml_cuda_hc_gdn_gated_norm_match(cgraph, j, &mm_idx, &z_mm) != 5 || z_mm >= 0) {
+        return;
+    }
+    const ggml_tensor * mw = cgraph->nodes[j + 1];
+    const ggml_tensor * w  = mw->src[0] == rn ? mw->src[1] : mw->src[0];
+    const ggml_tensor * z  = cgraph->nodes[j + 2]->src[0];
+    const ggml_tensor * y  = cgraph->nodes[j + 4];
+    if (!ggml_is_contiguous(y) || ggml_nelements(y) != 128*H*T) {
+        return;
+    }
+    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+        if (overlaps(y, gdn->src[s])) {
+            return;
+        }
+    }
+    if ((overlaps(y, gdn) && y->data != gdn->data) || overlaps(y, z) || overlaps(y, w)) {
+        return;
+    }
+    for (const ggml_tensor * t : between) {
+        if (overlaps(y, t) || overlaps(y, t->src[0]) || overlaps(y, t->src[1]) || overlaps(t, z) || overlaps(t, w) ||
+                overlaps(t, x)) {
+            return;
+        }
+    }
+    float eps;
+    memcpy(&eps, rn->op_params, sizeof(float));
+    ctx.gdn_gnorms.push_back({ gdn, rn, (const float *) w->data, (const float *) z->data, (float *) y->data,
+                               mm_idx >= 0 ? cgraph->nodes[mm_idx]->src[1] : nullptr, eps, false });
+}
+
 static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
 
     static bool disable_fusion = getenv("GGML_CUDA_DISABLE_FUSION") != nullptr && std::atoi(getenv("GGML_CUDA_DISABLE_FUSION"));
@@ -7503,6 +7580,13 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
     }
 
+    if (node->op == GGML_OP_RMS_NORM && node->ne[0] == 128 && !cuda_ctx->gdn_gnorms.empty()) {
+        for (const auto & e : cuda_ctx->gdn_gnorms) {
+            if (e.rn == node && e.done) {
+                return 4; // RMS_NORM, MUL(w), RESHAPE(z), SIGMOID, MUL: computed with the delta net
+            }
+        }
+    }
     if (node->op == GGML_OP_RMS_NORM && node->ne[0] == 128) {
         int mm_idx = -1, z_mm = -1;
         const int n = ggml_cuda_hc_gdn_gated_norm_match(cgraph, i, &mm_idx, &z_mm);
@@ -8022,6 +8106,7 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
 
     // gated_delta_net -> cpy: scatter recurrent-state snapshots into the cache
     if (node->op == GGML_OP_GATED_DELTA_NET) {
+        ggml_cuda_gdn_gnorm_lookahead(*cuda_ctx, cgraph, i);
         ggml_cuda_gated_delta_net_fused_cache fused_state_cpy;
         const int nodes_to_skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i, fused_state_cpy);
         if (nodes_to_skip > 0) {
@@ -9231,6 +9316,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             std::vector<deferred_concat> deferred_concats;
             cuda_ctx->f16_inplace.clear();
             cuda_ctx->gdn_qknorms.clear();
+            cuda_ctx->gdn_gnorms.clear();
             cuda_ctx->hcp_inject_node = nullptr;
             cuda_ctx->hcp_shexp_node  = nullptr;
             cuda_ctx->hcp_done.clear();

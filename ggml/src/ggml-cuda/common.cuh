@@ -1535,6 +1535,17 @@ struct ggml_backend_cuda_context {
         float eps_q, eps_k, sc_q, sc_k;
     };
     std::vector<gdn_qknorm> gdn_qknorms;
+    // gated-DeltaNet gated norms (RMS_NORM -> MUL(w), SIGMOID(z) -> MUL) run by the delta-net launch (epilogue, or the
+    // standalone kernel right after it): the graph loop skips the 5 nodes from `rn` once `done` is set; reset per evaluation
+    struct gdn_gnorm {
+        const ggml_tensor * gdn, * rn;
+        const float * w, * z;
+        float * y;
+        const ggml_tensor * q8_src; // the output projection's src1 (q8_1 copy), or nullptr
+        float eps;
+        bool done;
+    };
+    std::vector<gdn_gnorm> gdn_gnorms;
     // GDN nodes that read their state straight from the recurrent cache (their GET_ROWS gather is skipped)
     struct gdn_state_row { const ggml_tensor * gdn; const float * base; const int32_t * ids; };
     std::vector<gdn_state_row> gdn_state_rows;

@@ -1,3 +1,5 @@
+#include "gdn-gnorm.cuh"
+#include "hc-persist.cuh"
 #include "gated_delta_net.cuh"
 #include "ggml-cuda/common.cuh"
 
@@ -216,7 +218,7 @@ static __device__ __forceinline__ float gdn_group_sum(float x) {
 // KDA (per-row gate, g is [S_v, H, T, n_seqs]): exp(g) is staged per row next to k/q, the state is decayed first and
 // the decayed state feeds both dot products, i.e. kv = sum_i (exp(g[i]) S[i][col]) k[i] and S = exp(g) S + k delta, as
 // in gated_delta_net_cuda<.., KDA = true> (GLM-5-Next: 64 heads x 1024 tokens, gfx906: 11.6 ms there)
-template <int S_v, bool keep_rs_t, int LPC, bool QKNORM = false, int COLS = GDN_CT_COLS, bool KDA = false>
+template <int S_v, bool keep_rs_t, int LPC, bool QKNORM = false, int COLS = GDN_CT_COLS, bool KDA = false, bool GN = false>
 __global__ void __launch_bounds__(COLS * LPC, 1)
 gated_delta_net_colthread(const float * q, const float * k, const float * v, const float * g, const float * beta,
                           const float * curr_state, float * dst, float * state,
@@ -226,7 +228,7 @@ gated_delta_net_colthread(const float * q, const float * k, const float * v, con
                           const uint3 neqk1_magic, const uint3 rq3_magic,
                           float scale, int64_t state_slot_stride, int K,
                           float eps_q = 0.0f, float eps_k = 0.0f, float sc_q = 1.0f, float sc_k = 1.0f,
-                          const int32_t * __restrict__ s_ids = nullptr) {
+                          const int32_t * __restrict__ s_ids = nullptr, const gdn_gn_params gn = {}) {
     constexpr int R       = S_v / LPC;           // state rows per lane
     constexpr int NT      = COLS * LPC;   // threads per block
     const uint32_t h_idx    = blockIdx.x;
@@ -405,6 +407,11 @@ gated_delta_net_colthread(const float * q, const float * k, const float * v, con
             *(float4 *) (cs + 4*(sub + LPC*(i/4))) = make_float4(s[i + 0], s[i + 1], s[i + 2], s[i + 3]);
         }
     }
+
+    if constexpr (GN) {
+        // the gated norm of this head's rows (one sequence, n_tokens <= NT/128; see gdn_gn_epilogue)
+        gdn_gn_epilogue<COLS * LPC>(gn, dst, (int) H, (int) h_idx, (int) n_tokens);
+    }
 }
 
 // Decode (S_v 128, not KDA; templated for 1-4 tokens, used for 1): the column-per-thread kernel above spends its time on serialized
@@ -415,7 +422,7 @@ gated_delta_net_colthread(const float * q, const float * k, const float * v, con
 // states): 9.45 -> 8.7 us; in the engine (2+2 tensor, where the other GPUs' traffic stretches each round trip) tg128
 // 71.0 -> 73.6 t/s. KDA: the per-row exp(g) chunks are loaded with k/q, and the state is decayed before the k dot (as in
 // gated_delta_net_colthread<.., KDA = true>).
-template <bool keep_rs_t, int COLS, int TT, bool KDA = false>
+template <bool keep_rs_t, int COLS, int TT, bool KDA = false, bool GN = false>
 __global__ void __launch_bounds__(COLS * 16, 1)
 gated_delta_net_decode(const float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
                        const float * __restrict__ g, const float * __restrict__ beta,
@@ -423,7 +430,8 @@ gated_delta_net_decode(const float * __restrict__ q, const float * __restrict__ 
                        int64_t H, int64_t sq1, int64_t sq2, int64_t sq3, int64_t sv1, int64_t sv2, int64_t sv3,
                        int64_t sb1, int64_t sb2, int64_t sb3,
                        const uint3 neqk1_magic, const uint3 rq3_magic,
-                       float scale, int64_t state_slot_stride, int K, const int32_t * __restrict__ s_ids) {
+                       float scale, int64_t state_slot_stride, int K, const int32_t * __restrict__ s_ids,
+                       const gdn_gn_params gn = {}) {
     constexpr int S_v = 128, LPC = 16, R = S_v / LPC;
     const uint32_t h_idx    = blockIdx.x;
     const uint32_t sequence = blockIdx.y;
@@ -558,10 +566,16 @@ gated_delta_net_decode(const float * __restrict__ q, const float * __restrict__ 
             *(float4 *) (cs + 4*(sub + LPC*(i/4))) = make_float4(s[i + 0], s[i + 1], s[i + 2], s[i + 3]);
         }
     }
+
+    if constexpr (GN) {
+        gdn_gn_epilogue<COLS * 16>(gn, dst, (int) H, (int) h_idx, TT);
+    }
 }
 
+// launch_gated_delta_net returns whether the kernel also ran the gated norm (gn != nullptr requests it; only the
+// one-sequence decode / small-batch kernels with >= 128 threads per token can)
 template <bool KDA, bool keep_rs_t>
-static void launch_gated_delta_net(
+static bool launch_gated_delta_net(
         const float * q_d, const float * k_d, const float * v_d,
         const float * g_d, const float * b_d, const float * s_d,
         float * dst_d, float * state_d,
@@ -571,7 +585,9 @@ static void launch_gated_delta_net(
         int64_t sb1,   int64_t sb2, int64_t sb3,
         int64_t neqk1, int64_t rq3,
         float scale, int64_t state_slot_stride, int K, cudaStream_t stream,
-        const ggml_backend_cuda_context::gdn_qknorm * qkn = nullptr, const int32_t * s_ids = nullptr) {
+        const ggml_backend_cuda_context::gdn_qknorm * qkn = nullptr, const int32_t * s_ids = nullptr,
+        const gdn_gn_params * gn = nullptr) {
+    bool gn_done = false;
     //TODO: Add chunked kernel for even faster pre-fill
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     const int num_warps = 4;
@@ -600,20 +616,31 @@ static void launch_gated_delta_net(
             static const int dec_cols = [] { const char * e = getenv("GGML_GDN_DECODE"); return e ? atoi(e) : 32; }(); // 0: off
             // single-token decode only: at 4 tokens the register-held k/q of every token made it slower (pp4 20.71 -> 20.97 ms)
             if (n_tokens == 1 && !qkn && dec_cols > 0) {
-#define GDN_DEC(C, TT) gated_delta_net_decode<keep_rs_t, C, TT, KDA><<<dim3(H, n_seqs, 128 / (C)), (C) * 16, 0, stream>>>( \
+#define GDN_DEC(C, TT) do { \
+                    if constexpr ((C) == 32 && !KDA) { if (gn && n_seqs == 1) { \
+                        gated_delta_net_decode<keep_rs_t, C, TT, KDA, true><<<dim3(H, n_seqs, 128 / (C)), (C) * 16, 0, stream>>>( \
+                        q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, \
+                        neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_ids, *gn); gn_done = true; break; } } \
+                    gated_delta_net_decode<keep_rs_t, C, TT, KDA><<<dim3(H, n_seqs, 128 / (C)), (C) * 16, 0, stream>>>( \
                     q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, \
-                    neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_ids)
+                    neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_ids); } while (0)
 #define GDN_DEC_T(C) switch (n_tokens) { case 1: GDN_DEC(C, 1); break; case 2: GDN_DEC(C, 2); break; \
                                          case 3: GDN_DEC(C, 3); break; default: GDN_DEC(C, 4); break; }
                 if (dec_cols == 4) { GDN_DEC_T(4) } else if (dec_cols == 8) { GDN_DEC_T(8) } else if (dec_cols == 16) { GDN_DEC_T(16) } else { GDN_DEC_T(32) }
 #undef GDN_DEC_T
 #undef GDN_DEC
-                return;
+                return gn_done;
             }
             if (n_tokens < 8 && !qkn) {
-#define GDN_SMALL(C) gated_delta_net_colthread<128, keep_rs_t, 16, false, C, KDA><<<dim3(H, n_seqs, 128 / (C)), (C) * 16, 0, stream>>>( \
+#define GDN_SMALL(C) do { \
+                    if constexpr ((C) == 32 && !KDA) { if (gn && n_seqs == 1 && n_tokens <= 4) { \
+                        gated_delta_net_colthread<128, keep_rs_t, 16, false, C, KDA, true><<<dim3(H, n_seqs, 128 / (C)), (C) * 16, 0, stream>>>( \
+                        q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
+                        sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, 0.0f, 0.0f, 1.0f, 1.0f, s_ids, *gn); \
+                        gn_done = true; break; } } \
+                    gated_delta_net_colthread<128, keep_rs_t, 16, false, C, KDA><<<dim3(H, n_seqs, 128 / (C)), (C) * 16, 0, stream>>>( \
                     q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, \
-                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, 0.0f, 0.0f, 1.0f, 1.0f, s_ids)
+                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, 0.0f, 0.0f, 1.0f, 1.0f, s_ids); } while (0)
                 if (small_cols == 4) {
                     GDN_SMALL(4);
                 } else if (small_cols == 16) {
@@ -624,7 +651,7 @@ static void launch_gated_delta_net(
                     GDN_SMALL(32);
                 }
 #undef GDN_SMALL
-                return;
+                return gn_done;
             }
             const dim3 grid(H, n_seqs, 128 / GDN_CT_COLS);
             if (qkn) {
@@ -632,7 +659,7 @@ static void launch_gated_delta_net(
                     q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                     sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K,
                     qkn->eps_q, qkn->eps_k, qkn->sc_q, qkn->sc_k);
-                return;
+                return gn_done;
             }
             if (lpc == 16) {
                 gated_delta_net_colthread<128, keep_rs_t, 16, false, GDN_CT_COLS, KDA><<<grid, GDN_CT_COLS * 16, 0, stream>>>(
@@ -651,7 +678,7 @@ static void launch_gated_delta_net(
                     q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
                     sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K);
             }
-            return;
+            return gn_done;
         }
     }
 
@@ -689,7 +716,11 @@ static void launch_gated_delta_net(
             GGML_ABORT("fatal error");
             break;
     }
+    return false;
 }
+
+// per (virtual device, stream): one counter per head for gdn_gn_epilogue, zero between launches
+static __device__ unsigned int g_gdn_gn_cnt[GGML_CUDA_MAX_DEVICES*GGML_CUDA_MAX_STREAMS][256];
 
 static void ggml_cuda_op_gated_delta_net_impl(
         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache) {
@@ -783,6 +814,31 @@ static void ggml_cuda_op_gated_delta_net_impl(
         state_slot_stride = cache->slot_stride;
     }
 
+    // the gated norm that follows this delta net (matched by the graph loop, see ggml_cuda_gdn_gnorm_lookahead)
+    ggml_backend_cuda_context::gdn_gnorm * gne = nullptr;
+    for (auto & e : ctx.gdn_gnorms) {
+        if (e.gdn == dst) {
+            gne = &e;
+            break;
+        }
+    }
+    gdn_gn_params gnp = {};
+    if (gne) {
+        static unsigned int * cnt_base[GGML_CUDA_MAX_DEVICES] = {};
+        const int phys = ggml_cuda_info().devices[ctx.device].physical_device;
+        if (cnt_base[phys] == nullptr) {
+            CUDA_CHECK(cudaGetSymbolAddress((void **) &cnt_base[phys], (const void *) &g_gdn_gn_cnt));
+        }
+        gnp.w   = gne->w;
+        gnp.z   = gne->z;
+        gnp.y   = gne->y;
+        gnp.yq  = ggml_cuda_hc_gdn_gnorm_q8(ctx, gne->q8_src);
+        gnp.cnt = cnt_base[phys] + (size_t) (ctx.device*GGML_CUDA_MAX_STREAMS + ctx.curr_stream_no)*256;
+        gnp.eps = gne->eps;
+    }
+    const gdn_gn_params * gn = gne && !kda && n_seqs == 1 && H <= 256 ? &gnp : nullptr;
+    bool gn_done = false;
+
     GGML_ASSERT(!(kda && qkn));
     if (kda) {
         if (keep_rs) {
@@ -796,14 +852,22 @@ static void ggml_cuda_op_gated_delta_net_impl(
         }
     } else {
         if (keep_rs) {
-            launch_gated_delta_net<false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+            gn_done = launch_gated_delta_net<false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream, qkn, s_ids);
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream, qkn, s_ids, gn);
         } else {
-            launch_gated_delta_net<false, false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
+            gn_done = launch_gated_delta_net<false, false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
                 S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
-                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream, qkn, s_ids);
+                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, stream, qkn, s_ids, gn);
         }
+    }
+    if (gne) {
+        if (!gn_done) {
+            // the kernel path had no epilogue: the standalone gated norm, right after the delta net
+            ggml_cuda_hc_gdn_gated_norm_raw(stream, dst_d, gnp.w, gnp.z, gnp.y, gnp.yq, (int) H, (int) n_tokens,
+                S_v, S_v*H, gnp.eps);
+        }
+        gne->done = true;
     }
 }
 

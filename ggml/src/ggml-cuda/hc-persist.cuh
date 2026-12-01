@@ -30,6 +30,11 @@ int ggml_cuda_hc_persist_done(ggml_backend_cuda_context & ctx, const ggml_tensor
 // GDN gated norm (RMS_NORM, MUL, RESHAPE, SIGMOID, MUL) in one kernel, with the q8_1 copy of the output projection input
 int  ggml_cuda_hc_gdn_gated_norm_match(const ggml_cgraph * cgraph, int i, int * mm_idx, int * z_mm);
 void ggml_cuda_hc_gdn_gated_norm(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i, int mm_idx, int o = 0);
+// the q8_1 copy of the gated norm's output for the output projection (q8 cache entry keyed by y, its src1), or nullptr
+block_q8_1 * ggml_cuda_hc_gdn_gnorm_q8(ggml_backend_cuda_context & ctx, const ggml_tensor * y);
+// the standalone gated norm kernel on raw pointers (x [128, H, T] with strides sx1, sx2; z, y contiguous)
+void ggml_cuda_hc_gdn_gated_norm_raw(cudaStream_t stream, const float * x, const float * w, const float * z, float * y,
+        block_q8_1 * yq, int H, int T, int64_t sx1, int64_t sx2, float eps);
 // fused tensor-parallel AllReduce (GGML_CUDA_HCP_AR=1): the comm backend defers qualifying AllReduces (2 GPUs, [2560, <=4]
 // f32); each graph evaluation's start decides whether a persistent kernel absorbs it, else runs the exchange right away
 bool ggml_cuda_hcp_ar_defer(const int * dev_ids, int n, ggml_tensor ** tensors, void * const * streams);
