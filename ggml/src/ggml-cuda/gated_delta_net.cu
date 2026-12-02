@@ -574,6 +574,116 @@ gated_delta_net_decode(const float * __restrict__ q, const float * __restrict__ 
 
 // launch_gated_delta_net returns whether the kernel also ran the gated norm (gn != nullptr requests it; only the
 // one-sequence decode / small-batch kernels with >= 128 threads per token can)
+// GGML_GDN_DEC_NT (default 1; from the Porcino Motorino fork, denzelwashingtops 2026-11-28): the MTP verify (2..4
+// tokens, one state per rollback slot) as gated_delta_net_colthread<128, true, 16, false, 32> with the same arithmetic in
+// the same order (bit-identical), but LDS sized for TT tokens, 2 blocks per CU, the state load issued after the k/q
+// staging, and non-temporal stores of the rollback states (read only after a rejection) so they do not evict the
+// activations from L2; GN: the fused gated norm epilogue as in colthread
+template <int TT, bool GN = false>
+__global__ void __launch_bounds__(32 * 16, 2)
+gated_delta_net_verify_nt(const float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
+                          const float * __restrict__ g, const float * __restrict__ beta,
+                          const float * __restrict__ curr_state, float * __restrict__ dst, float * __restrict__ state,
+                          int64_t H, int64_t sq1, int64_t sq2, int64_t sq3, int64_t sv1, int64_t sv2, int64_t sv3,
+                          int64_t sb1, int64_t sb2, int64_t sb3,
+                          const uint3 neqk1_magic, const uint3 rq3_magic,
+                          float scale, int64_t state_slot_stride, int K, const int32_t * __restrict__ s_ids,
+                          const gdn_gn_params gn = {}) {
+    constexpr int S_v = 128, LPC = 16, COLS = 32, R = S_v / LPC, NT = COLS * LPC;
+    const uint32_t h_idx    = blockIdx.x;
+    const uint32_t sequence = blockIdx.y;
+    const int      sub      = threadIdx.x % LPC;
+    const int      col      = blockIdx.z * COLS + threadIdx.x / LPC;
+
+    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
+    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
+
+    const float * q_base = q + iq3 * sq3 + iq1 * sq1;
+    const float * k_base = k + iq3 * sq3 + iq1 * sq1;
+    const float * v_base = v + sequence * sv3 + h_idx * sv1;
+    const float * b_base = beta + sequence * sb3 + h_idx * sb1;
+    const float * g_base = g + sequence * sb3 + h_idx * sb1;
+
+    float * attn_data = dst + (sequence * TT * H + h_idx) * S_v;
+    state += (sequence * H + h_idx) * S_v * S_v;
+    const int64_t s_row = s_ids ? (int64_t) s_ids[sequence] : (int64_t) sequence;
+    const float * s_in = curr_state + s_row * H * S_v * S_v + h_idx * S_v * S_v + (int64_t) col * S_v;
+
+    __shared__ float4 sk [TT][S_v / 4];
+    __shared__ float4 sqs[TT][S_v / 4];
+    __shared__ float  sg [TT];
+    __shared__ float  sb [TT];
+    __shared__ float  sv [TT][COLS];
+
+    ggml_cuda_pdl_sync();
+    for (int idx = threadIdx.x; idx < TT * (S_v / 4); idx += NT) {
+        const int tt = idx / (S_v / 4), i4 = idx % (S_v / 4);
+        sk [tt][i4] = *(const float4 *) (k_base + tt * sq2 + 4 * i4);
+        sqs[tt][i4] = *(const float4 *) (q_base + tt * sq2 + 4 * i4);
+    }
+    if (threadIdx.x < TT) {
+        sg[threadIdx.x] = expf(g_base[threadIdx.x * sb2]);
+        sb[threadIdx.x] = b_base[threadIdx.x * sb2];
+    }
+    for (int idx = threadIdx.x; idx < TT * COLS; idx += NT) {
+        const int tt = idx / COLS, c = idx % COLS;
+        sv[tt][c] = v_base[tt * sv2 + blockIdx.z * COLS + c];
+    }
+    float s[R];
+#pragma unroll
+    for (int i = 0; i < R; i += 4) {
+        const float4 t = *(const float4 *) (s_in + 4*(sub + LPC*(i/4)));
+        s[i + 0] = t.x; s[i + 1] = t.y; s[i + 2] = t.z; s[i + 3] = t.w;
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int tt = 0; tt < TT; ++tt) {
+        const float vcol = sv[tt][threadIdx.x / LPC];
+        const float gv   = sg[tt];
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#pragma unroll
+        for (int i = 0; i < R; i += 4) {
+            const float4 kk = sk[tt][sub + LPC*(i/4)];
+            a0 += s[i + 0] * kk.x; a1 += s[i + 1] * kk.y; a2 += s[i + 2] * kk.z; a3 += s[i + 3] * kk.w;
+        }
+        const float kv    = gdn_group_sum<LPC>((a0 + a1) + (a2 + a3));
+        const float delta = (vcol - gv * kv) * sb[tt];
+
+        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+#pragma unroll
+        for (int i = 0; i < R; i += 4) {
+            const float4 kk = sk [tt][sub + LPC*(i/4)];
+            const float4 qq = sqs[tt][sub + LPC*(i/4)];
+            s[i + 0] = gv * s[i + 0] + kk.x * delta;
+            s[i + 1] = gv * s[i + 1] + kk.y * delta;
+            s[i + 2] = gv * s[i + 2] + kk.z * delta;
+            s[i + 3] = gv * s[i + 3] + kk.w * delta;
+            b0 += s[i + 0] * qq.x; b1 += s[i + 1] * qq.y; b2 += s[i + 2] * qq.z; b3 += s[i + 3] * qq.w;
+        }
+        const float attn = gdn_group_sum<LPC>((b0 + b1) + (b2 + b3));
+        if (sub == 0) {
+            attn_data[tt * S_v * H + col] = attn * scale;
+        }
+        const int target_slot = TT - 1 - tt;
+        if (target_slot < K) {
+            float * cs = state + target_slot * state_slot_stride + (int64_t) col * S_v;
+#pragma unroll
+            for (int i = 0; i < R; i += 4) {
+                float4 * dst4 = (float4 *) (cs + 4*(sub + LPC*(i/4)));
+                __builtin_nontemporal_store(s[i + 0], &dst4->x);
+                __builtin_nontemporal_store(s[i + 1], &dst4->y);
+                __builtin_nontemporal_store(s[i + 2], &dst4->z);
+                __builtin_nontemporal_store(s[i + 3], &dst4->w);
+            }
+        }
+    }
+
+    if constexpr (GN) {
+        gdn_gn_epilogue<NT>(gn, dst, (int) H, (int) h_idx, TT);
+    }
+}
+
 template <bool KDA, bool keep_rs_t>
 static bool launch_gated_delta_net(
         const float * q_d, const float * k_d, const float * v_d,
@@ -630,6 +740,26 @@ static bool launch_gated_delta_net(
 #undef GDN_DEC_T
 #undef GDN_DEC
                 return gn_done;
+            }
+            static const bool dec_nt = [] { const char * e = getenv("GGML_GDN_DEC_NT"); return !e || atoi(e) != 0; }();
+            if constexpr (!KDA && keep_rs_t) {
+                if (dec_nt && n_tokens >= 2 && n_tokens <= 4 && !qkn && small_cols == 32) {
+#define GDN_VNT(TT_) do { \
+                        if (gn && n_seqs == 1) { \
+                            gated_delta_net_verify_nt<TT_, true><<<dim3(H, n_seqs, 4), 512, 0, stream>>>( \
+                            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, \
+                            neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_ids, *gn); gn_done = true; break; } \
+                        gated_delta_net_verify_nt<TT_><<<dim3(H, n_seqs, 4), 512, 0, stream>>>( \
+                        q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, \
+                        neqk1_magic, rq3_magic, scale, state_slot_stride, K, s_ids); } while (0)
+                    switch (n_tokens) {
+                        case 2: GDN_VNT(2); break;
+                        case 3: GDN_VNT(3); break;
+                        default: GDN_VNT(4); break;
+                    }
+#undef GDN_VNT
+                    return gn_done;
+                }
             }
             if (n_tokens < 8 && !qkn) {
 #define GDN_SMALL(C) do { \

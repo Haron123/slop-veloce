@@ -452,10 +452,111 @@ static __global__ void __launch_bounds__(128) gdn_conv_block_dec(const gdn_conv_
     }
 }
 
+// GGML_GDN_CONV_FAST (default 1; from the Porcino Motorino fork, denzelwashingtops 2026-11-27): the same per-channel
+// arithmetic as gdn_conv_block_dec (conv, SiLU, tail selection, two-wave q/k sum then rsqrtf), but the block's state (3
+// floats per channel) and weights (4 per channel) are loaded coalesced through LDS and the tails are stored from LDS;
+// and with a deferred state gather (the kernel reads the cache row itself) an output over the graph's unused state copy
+// no longer forces the grid barrier (each block reads only its own channels' state before writing their tails)
+static bool gdn_conv_fast_enabled() {
+    static const bool en = [] { const char * e = getenv("GGML_GDN_CONV_FAST"); return !e || atoi(e) != 0; }();
+    return en;
+}
+
+template <int T>
+static __global__ void __launch_bounds__(128) gdn_conv_block_dec_fast(const gdn_conv_block_args a) {
+    const int tid = threadIdx.x, c0 = blockIdx.x*128, c = c0 + tid;
+    __shared__ float sstate[384];
+    __shared__ float wbuf[512];
+    __shared__ float sbuf[4][384];
+    constexpr int NW = 128/WARP_SIZE;
+    __shared__ float part[NW][T];
+
+    const float * state = (a.state_ids ? a.state + (int64_t) a.state_ids[0]*a.state_row : a.state) + c0*3;
+    sstate[tid]       = state[tid];
+    sstate[tid + 128] = state[tid + 128];
+    sstate[tid + 256] = state[tid + 256];
+    ((float4 *) wbuf)[tid] = ((const float4 *) (a.w + c0*4))[tid];
+
+    float seq[3 + T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        seq[3 + t] = a.x[t*a.sx_t + c];
+    }
+    __syncthreads();
+
+    seq[0] = sstate[tid*3 + 0];
+    seq[1] = sstate[tid*3 + 1];
+    seq[2] = sstate[tid*3 + 2];
+    const float w0 = wbuf[tid*4 + 0], w1 = wbuf[tid*4 + 1], w2 = wbuf[tid*4 + 2], w3 = wbuf[tid*4 + 3];
+
+    if (a.bar) {
+        gdn_conv_grid_barrier(a.bar);
+    }
+
+    float y[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) {
+        y[t] = ggml_cuda_op_silu_single(seq[t]*w0 + seq[t + 1]*w1 + seq[t + 2]*w2 + seq[t + 3]*w3);
+        a.silu[t*a.sd + c] = y[t];
+    }
+
+    const int ns = a.n_slots;
+    for (int s = 0; s < ns; ++s) {
+        const int ts = a.tail_start[s];
+        float t0 = seq[0], t1 = seq[1], t2 = seq[2];
+#pragma unroll
+        for (int q = 1; q <= T; ++q) {
+            if (q == ts) { t0 = seq[q]; t1 = seq[q + 1]; t2 = seq[q + 2]; }
+        }
+        sbuf[s][tid*3 + 0] = t0;
+        sbuf[s][tid*3 + 1] = t1;
+        sbuf[s][tid*3 + 2] = t2;
+    }
+
+    const bool is_q = c0 >= a.q_c0 && c0 < a.q_c0 + a.n_qh*128;
+    const bool is_k = c0 >= a.k_c0 && c0 < a.k_c0 + a.n_kh*128;
+    const int lane = tid % WARP_SIZE, wid = tid / WARP_SIZE;
+    if (is_q || is_k) {
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float ss = warp_reduce_sum(y[t]*y[t]);
+            if (lane == 0) {
+                part[wid][t] = ss;
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int s = 0; s < ns; ++s) {
+        float * dst = a.tail[s] + c0*3;
+        dst[tid]       = sbuf[s][tid];
+        dst[tid + 128] = sbuf[s][tid + 128];
+        dst[tid + 256] = sbuf[s][tid + 256];
+    }
+
+    if (is_q || is_k) {
+        const float eps = is_q ? a.q_eps : a.k_eps, scale = is_q ? a.q_scale : a.k_scale;
+        float * out = is_q ? a.qn : a.kn;
+        const int h = (c0 - (is_q ? a.q_c0 : a.k_c0))/128;
+        const int64_t st = is_q ? a.q_st : a.k_st;
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float tot = 0.0f;
+#pragma unroll
+            for (int i = 0; i < NW; ++i) {
+                tot += part[i][t];
+            }
+            const float r = rsqrtf(tot/128.0f + eps);
+            out[t*st + h*128 + tid] = (y[t]*r)*scale;
+        }
+    }
+}
+
 bool ggml_cuda_gdn_conv_block_dec_ok(const ggml_tensor * concat, const ggml_tensor * conv, const ggml_tensor * silu,
                                      const ggml_tensor * const * tails_cpy, int n_slots,
                                      const ggml_tensor * q_rms, const ggml_tensor * q_scale,
-                                     const ggml_tensor * k_rms, const ggml_tensor * k_scale, bool * need_barrier) {
+                                     const ggml_tensor * k_rms, const ggml_tensor * k_scale, bool * need_barrier,
+                                     bool state_deferred) {
     static const bool disabled = [] { const char * e = getenv("GGML_GDN_CONV_BLOCK_DEC"); return e && atoi(e) == 0; }();
     *need_barrier = false;
     static const bool dbg = getenv("GGML_GDN_CONV_BLOCK_DBG") != nullptr;
@@ -490,12 +591,15 @@ bool ggml_cuda_gdn_conv_block_dec_ok(const ggml_tensor * concat, const ggml_tens
     const ggml_tensor * w = conv->src[1];
     // outputs over the (dead) inputs state / x need the grid barrier (silu exactly replacing x does not: each thread
     // reads its channel before writing it); outputs may not overlap each other or the weights
+    // a deferred state gather (GGML_GDN_CONV_FAST): the kernel reads the cache row, not the graph's state copy, so
+    // outputs over that copy need no barrier
+    const bool check_state = !(gdn_conv_fast_enabled() && state_deferred);
     if ((overlaps(silu, xt) && !(silu->data == xt->data && silu->nb[1] == xt->nb[0] && xt->nb[1] == sizeof(float))) ||
-            overlaps(silu, state)) {
+            (check_state && overlaps(silu, state))) {
         *need_barrier = true;
     }
     for (const ggml_tensor * o : { q_scale, k_scale }) {
-        if (overlaps(o, state) || overlaps(o, xt)) {
+        if ((check_state && overlaps(o, state)) || overlaps(o, xt)) {
             *need_barrier = true;
         }
     }
@@ -509,14 +613,17 @@ bool ggml_cuda_gdn_conv_block_dec_ok(const ggml_tensor * concat, const ggml_tens
         if (d->type != GGML_TYPE_F32 || !ggml_is_contiguous(d) || ggml_nelements(d) != 3*n_c) {
             CB_FAIL(8);
         }
-        for (const ggml_tensor * o : { state, xt, silu, w, q_scale, k_scale }) {
+        if (check_state && overlaps(d, state)) {
+            CB_FAIL(9);
+        }
+        for (const ggml_tensor * o : { xt, silu, w, q_scale, k_scale }) {
             if (overlaps(d, o)) {
                 CB_FAIL(9);
             }
         }
     }
     if (dbg) {
-        fprintf(stderr, "convblock barrier %d n_t %d\n", (int) *need_barrier, (int) n_t);
+        fprintf(stderr, "convblock barrier %d n_t %d sdef %d\n", (int) *need_barrier, (int) n_t, (int) state_deferred);
     }
     return true;
 #undef CB_FAIL
@@ -568,7 +675,17 @@ void ggml_cuda_gdn_conv_block_dec(ggml_backend_cuda_context & ctx, const ggml_te
         }
         a.bar = bar_base[phys] + 2*(ctx.device*GGML_CUDA_MAX_STREAMS + ctx.curr_stream_no);
     }
-    gdn_conv_block_dec<<<a.n_c/128, 128, 0, ctx.stream()>>>(a);
+    if (gdn_conv_fast_enabled() && a.n_t >= 1 && a.n_t <= 4 && a.n_slots <= 4 && a.sx_c == 1 && a.sw == 4 &&
+            ((uintptr_t) a.w) % 16 == 0) {
+        switch (a.n_t) {
+            case 1: gdn_conv_block_dec_fast<1><<<a.n_c/128, 128, 0, ctx.stream()>>>(a); break;
+            case 2: gdn_conv_block_dec_fast<2><<<a.n_c/128, 128, 0, ctx.stream()>>>(a); break;
+            case 3: gdn_conv_block_dec_fast<3><<<a.n_c/128, 128, 0, ctx.stream()>>>(a); break;
+            default: gdn_conv_block_dec_fast<4><<<a.n_c/128, 128, 0, ctx.stream()>>>(a); break;
+        }
+    } else {
+        gdn_conv_block_dec<<<a.n_c/128, 128, 0, ctx.stream()>>>(a);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

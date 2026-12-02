@@ -11,7 +11,8 @@ void ggml_cuda_ssm_conv_deferred(ggml_backend_cuda_context & ctx, const ggml_ten
 bool ggml_cuda_gdn_conv_block_dec_ok(const ggml_tensor * concat, const ggml_tensor * conv, const ggml_tensor * silu,
                                      const ggml_tensor * const * tails_cpy, int n_slots,
                                      const ggml_tensor * q_rms, const ggml_tensor * q_scale,
-                                     const ggml_tensor * k_rms, const ggml_tensor * k_scale, bool * need_barrier);
+                                     const ggml_tensor * k_rms, const ggml_tensor * k_scale, bool * need_barrier,
+                                     bool state_deferred = false);
 void ggml_cuda_gdn_conv_block_dec(ggml_backend_cuda_context & ctx, const ggml_tensor * concat, const ggml_tensor * conv,
                                   ggml_tensor * silu, const ggml_tensor * const * tails_view, const ggml_tensor * const * tails_cpy,
                                   int n_slots, const ggml_tensor * q_rms, ggml_tensor * q_scale,

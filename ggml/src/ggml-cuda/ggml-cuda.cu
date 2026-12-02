@@ -7837,6 +7837,12 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
         ok = ok && is > 0 && is + 7 < cgraph->n_nodes && ggml_node_get_use_count(cgraph, i) == n_slots + 1;
         bool need_barrier = false;
+        bool has_state_rows = false; // a deferred state gather: the kernel reads the cache row itself
+        for (const auto & e : cuda_ctx->conv_state_rows) {
+            if (e.first == node && e.second) {
+                has_state_rows = true;
+            }
+        }
         if (ok) {
             ggml_tensor * silu = cgraph->nodes[is + 1];
             const ggml_tensor * qv = cgraph->nodes[is + 2], * qr = cgraph->nodes[is + 3], * kv = cgraph->nodes[is + 5], * kr = cgraph->nodes[is + 6];
@@ -7850,7 +7856,8 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
                  ggml_node_get_use_count(cgraph, is + 5) == 1 && ggml_node_get_use_count(cgraph, is + 6) == 1 &&
                  !(qr->flags & GGML_TENSOR_FLAG_OUTPUT) && !(kr->flags & GGML_TENSOR_FLAG_OUTPUT) &&
                  !(cgraph->nodes[is]->flags & GGML_TENSOR_FLAG_OUTPUT) &&
-                 ggml_cuda_gdn_conv_block_dec_ok(node, cgraph->nodes[is], silu, tc, n_slots, qr, qs, kr, ks, &need_barrier);
+                 ggml_cuda_gdn_conv_block_dec_ok(node, cgraph->nodes[is], silu, tc, n_slots, qr, qs, kr, ks, &need_barrier,
+                                                 has_state_rows);
             // the unrelated nodes run after the kernel: they may not read or write its outputs
             const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
                 const char * a0 = (const char *) a->data, * b0 = (const char *) b->data;
