@@ -299,8 +299,22 @@ static __device__ __forceinline__ float moe_iq_dot(const moe_iq_raw & r, const b
 #ifndef MOE_IQ_PF
 #define MOE_IQ_PF 2
 #endif
+// Gate/up pairs (GLU) with one item ahead instead of MOE_IQ_PF and an occupancy floor, the same items in the same order
+// (same sums); 3-token 30-slot gate/up as Qwen3.8 per GPU (320 x 2560), gfx906 medians:
+//   iq3_s: its 5-word raw items x (gate, up) x 2 buffers took 75 VGPRs (3 waves per SIMD), now 64 / 4 waves: 62.4 -> 55.4 us
+//   iq2_xs / iq2_xxs / iq3_xxs: 52-64 -> 47 VGPRs, 5 waves: 39.2 -> 38.1, 41.4 -> 40.6, 43.0 -> 40.0 us
+//   iq2_s stays at MOE_IQ_PF: its 8 KB grid table already limits it to 4 blocks per CU (50.6 -> 51.2 us)
+// MOE_IQ_PF_GLU=2: all at MOE_IQ_PF (the old kernels)
+#ifndef MOE_IQ_PF_GLU
+#define MOE_IQ_PF_GLU 1
+#endif
+template <ggml_type type, bool GLU>
+static constexpr bool moe_iq_pf1() {
+    return GLU && MOE_IQ_PF_GLU == 1 && (type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ2_XS || type == GGML_TYPE_IQ2_XXS ||
+        type == GGML_TYPE_IQ3_XXS);
+}
 template <ggml_type type, bool GLU, int LPR, int RG>
-__launch_bounds__(256)
+__launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(!moe_iq_pf1<type, GLU>() ? 1 : type == GGML_TYPE_IQ3_S ? 4 : 5)))
 static __global__ void moe_coal_iq(
         const char * __restrict__ vg, const char * __restrict__ vu, const block_q8_1 * __restrict__ vy, float * __restrict__ dst,
         const int ncols_x, const int nrows_x, const int64_t sg_row, const int64_t sg_exp, const int64_t su_row, const int64_t su_exp,
@@ -312,7 +326,7 @@ static __global__ void moe_coal_iq(
     constexpr bool Q20 = type == GGML_TYPE_Q2_0; // no LDS tables
     constexpr bool I2S = type == GGML_TYPE_IQ2_S; // iq2s_grid in g2, direct signs
     constexpr bool I3S = type == GGML_TYPE_IQ3_S; // iq3s_grid in g3, direct signs
-    constexpr int  PF = MOE_IQ_PF;
+    constexpr int  PF = moe_iq_pf1<type, GLU>() ? 1 : MOE_IQ_PF;
     __shared__ uint2    g2[X2 ? 512 : XX ? 256 : I2S ? 1024 : 1];  // iq2xs_grid / iq2xxs_grid / iq2s_grid
     __shared__ uint32_t g3[X2 || I4 || XX || NL || Q20 || I2S ? 1 : I3S ? 512 : 256]; // iq3xxs_grid / iq3s_grid
     // ksigns_iq2xs expanded to byte masks (0x00 / 0xFF per value); iq2_s / iq3_s: every sign byte (direct sign bits)
