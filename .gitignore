@@ -158,8 +158,8 @@ AGENTS.local.md
 /runs/
 
 # AI agent documents: kept locally, not published
-/CLAUDE.md
-/AGENTS.md
-/current.md
-/fable.md
-/tg-research-*.md
+
+# AI assistant notes (local only); the AI-facing reference AI/README-AI.md is tracked
+/AI/*
+!/AI/README-AI.md
+/.rocprofv3/

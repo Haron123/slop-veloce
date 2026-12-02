@@ -1,6 +1,6 @@
 # glm-veloce: full reference
 
-The detailed companion to [README.md](README.md), written for AI assistants and anyone who wants the details: what the
+The detailed companion to [README.md](../README.md), written for AI assistants and anyone who wants the details: what the
 fork does, measured numbers, every run option, where the code lives and how to benchmark it correctly.
 
 glm-veloce is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp), by way of
@@ -209,4 +209,4 @@ an eye on `rocm-smi`.
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](../LICENSE).

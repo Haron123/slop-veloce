@@ -28,6 +28,6 @@ Open `http://<machine>:8080`. The MTP drafter is
 
 The MI50s are passively cooled: give them plenty of air, or cap them at 120 W (`sudo rocm-smi --setpoweroverdrive 120`).
 
-Benchmarks, all options and how it works: [README-AI.md](README-AI.md).
+Benchmarks, all options and how it works: [AI/README-AI.md](AI/README-AI.md).
 
 MIT license.
