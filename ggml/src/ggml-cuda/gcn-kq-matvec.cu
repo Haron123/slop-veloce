@@ -248,13 +248,21 @@ static __device__ __forceinline__ void kqmv_decode(const char * __restrict__ row
 #ifndef KQMV_PF
 #define KQMV_PF 2
 #endif
+// q4_K / q5_K (the plain item loop): unrolled once instead of twice where it pays (same items in the same order, same
+// sums): 90 / 102 -> 40 / 47 VGPRs (6 / 5 waves per SIMD instead of 2). 3-token gfx906 us, unroll 2 -> 1: q4_K 5120 x
+// 2560 26.5 -> 23.7, 6144 x 2560 30.7 -> 27.3, 2560 x 3072 21.6 -> 17.9; q5_K 30.1 -> 27.2, 35.2 -> 31.6, 24.0 -> 21.2;
+// but 3072 x 2560 (fewer, shorter rows) 18.5 -> 20.2 / 21.8 -> 23.0, so: >= 16 lanes per row or >= 4096 rows.
+// KQMV_Q45_U1=0: always 2
+#ifndef KQMV_Q45_U1
+#define KQMV_Q45_U1 1
+#endif
 // q6_K: 1 (its raw item is 13 registers; 2 items ahead took 135 VGPRs = 1 wave per SIMD: 3-token 5120 x 2560 41.7 us,
 // 1 ahead 28.8 us)
 #ifndef KQMV_PF_Q6K
 #define KQMV_PF_Q6K 1
 #endif
 
-template <ggml_type type, int NT, int LPR>
+template <ggml_type type, int NT, int LPR, int UNR = 2>
 __launch_bounds__(256)
 static __global__ void gcn_kq_mv(const char * __restrict__ W, const block_q8_1 * __restrict__ y, float * __restrict__ dst,
         const int K, const int M, const int RG, const int64_t w_stride, const int64_t y_stride, const int64_t d_stride,
@@ -395,7 +403,7 @@ static __global__ void gcn_kq_mv(const char * __restrict__ W, const block_q8_1 *
                 }
             }
         } else {
-#pragma unroll 2
+#pragma unroll UNR
             for (int it = sub; it < nit; it += LPR) {
                 kqmv_item r;
                 kqmv_decode<type>(wr, it, r);
@@ -900,17 +908,18 @@ void ggml_cuda_gcn_kq_matvec(ggml_backend_cuda_context & ctx, const ggml_tensor 
         float * dt = (float *) dst->data + t0*ds;
         const float * at = add ? (const float *) add->data + t0*as : nullptr;
         const dim3 grid((unsigned) ((groups + rg - 1)/rg));
-#define KQMV(T_, NT_, L_) gcn_kq_mv<T_, NT_, L_><<<grid, 256, smem, stream>>>((const char *) src0->data, yt, dt, (int) K, (int) M, rg, \
+        const bool u1 = KQMV_Q45_U1 && (lpr >= 16 || M >= 4096);
+#define KQMV(T_, NT_, L_, U_) gcn_kq_mv<T_, NT_, L_, U_><<<grid, 256, smem, stream>>>((const char *) src0->data, yt, dt, (int) K, (int) M, rg, \
             src0->nb[1], ys, ds, at, as, kqmv_swz)
-#define KQMV_L(T_, NT_) switch (lpr) { case 64: KQMV(T_, NT_, 64); break; case 32: KQMV(T_, NT_, 32); break; \
-            case 16: KQMV(T_, NT_, 16); break; default: KQMV(T_, NT_, 8); break; }
-#define KQMV_N(T_) switch (nt) { case 1: KQMV_L(T_, 1) break; case 2: KQMV_L(T_, 2) break; case 3: KQMV_L(T_, 3) break; \
-            default: KQMV_L(T_, 4) break; }
+#define KQMV_L(T_, NT_, U_) switch (lpr) { case 64: KQMV(T_, NT_, 64, U_); break; case 32: KQMV(T_, NT_, 32, U_); break; \
+            case 16: KQMV(T_, NT_, 16, U_); break; default: KQMV(T_, NT_, 8, U_); break; }
+#define KQMV_N(T_, U_) switch (nt) { case 1: KQMV_L(T_, 1, U_) break; case 2: KQMV_L(T_, 2, U_) break; case 3: KQMV_L(T_, 3, U_) break; \
+            default: KQMV_L(T_, 4, U_) break; }
         switch (src0->type) {
-            case GGML_TYPE_Q4_K: KQMV_N(GGML_TYPE_Q4_K) break;
-            case GGML_TYPE_Q5_K: KQMV_N(GGML_TYPE_Q5_K) break;
-            case GGML_TYPE_Q6_K: KQMV_N(GGML_TYPE_Q6_K) break;
-            default:             KQMV_N(GGML_TYPE_IQ4_XS) break;
+            case GGML_TYPE_Q4_K: if (u1) { KQMV_N(GGML_TYPE_Q4_K, 1) } else { KQMV_N(GGML_TYPE_Q4_K, 2) } break;
+            case GGML_TYPE_Q5_K: if (u1) { KQMV_N(GGML_TYPE_Q5_K, 1) } else { KQMV_N(GGML_TYPE_Q5_K, 2) } break;
+            case GGML_TYPE_Q6_K: KQMV_N(GGML_TYPE_Q6_K, 2) break;
+            default:             KQMV_N(GGML_TYPE_IQ4_XS, 2) break;
         }
 #undef KQMV_N
 #undef KQMV_L
