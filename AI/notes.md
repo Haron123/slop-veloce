@@ -94,7 +94,15 @@ HIP_VISIBLE_DEVICES=0,1 LLAMA_CKPT_LAST_VERIFY=1 ./build-sub/bin/llama-server -m
 - Shorter answers with less thinking: `--chat-template-kwargs '{"reasoning_effort":"low"}'`.
 
 **Server, layer split:** replace `-sm tensor` with `-sm layer -ts 1,1,1,1,1,1 -fit off` (`-c 131072` fits; 204800 does
-not with six stages).
+not with six stages). Two stages fit the model, 256K context, the image projector and the drafter:
+
+```
+HIP_VISIBLE_DEVICES=0,1 LLAMA_CKPT_LAST_VERIFY=1 LLAMA_MTP_DRAFT_VOCAB=131072 ./build-sub/bin/llama-server -m ~/models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --mmproj ~/models/mmproj-F16.gguf -md ~/models/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf --spec-draft-n-max 2 -ngl 999 -fa on -fit off -sm layer -ts 1.30,1 -b 2048 -ub 320 -np 1 -c 262144 --lazy-mode on --jinja --host 0.0.0.0 --port 8080 -cram 4096
+```
+
+`-ub 512` prefills faster but does not fit in 64 GB of VRAM at this context. `LLAMA_MTP_DRAFT_VOCAB=131072` lets the
+drafter propose only the first 131072 token ids (a smaller draft head, slightly faster; the output is still verified by
+the full model).
 
 **Benchmark:**
 
