@@ -154,12 +154,12 @@ a.out.*
 AGENTS.local.md
 .pi/SYSTEM.md
 
-# benchmark outputs of tools/mi50 (kept in ~/glm-veloce-work/runs)
+# benchmark outputs of tools/mi50
 /runs/
 
-# AI agent documents: kept locally, not published
-
-# AI assistant notes (local only); the AI-facing reference AI/README-AI.md is tracked
+# local working notes; AI/notes.md is the published reference
 /AI/*
-!/AI/README-AI.md
+!/AI/notes.md
+
+# profiler output
 /.rocprofv3/

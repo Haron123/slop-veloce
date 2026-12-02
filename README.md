@@ -3,8 +3,8 @@
 A [llama.cpp](https://github.com/ggml-org/llama.cpp) fork that runs **Qwen3.8 Flash-Next** fast on two
 **AMD Instinct MI50** (32 GB, gfx906) cards.
 
-- **~105 t/s** writing code with MTP speculative decoding, 75-80 t/s without
-- **~940 t/s** prompt processing
+- **~113 t/s** with MTP speculative decoding (mixed prompts, tensor split, 150 W), ~81 t/s without
+- **~780 t/s** prompt processing on a 12K-token prompt (tensor split; ~940 t/s in layer split)
 - **2.1x faster** than [castagna-veloce](https://github.com/benpeterson40/castagna-veloce), which it is based on, with
   the same output quality
 
@@ -20,14 +20,14 @@ cmake --build build-sub -j$(nproc) --target llama-server
 ## Run
 
 ```
-HIP_VISIBLE_DEVICES=0,1 LLAMA_CKPT_LAST_VERIFY=1 ./build-sub/bin/llama-server -m ~/models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf -md ~/models/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf --spec-draft-n-max 2 -ngl 999 -fa on -sm layer -ts 1,1,1,1,1,1 -fit off -b 2048 -ub 512 -np 1 -c 131072 --lazy-mode on --jinja --host 0.0.0.0 --port 8080
+HIP_VISIBLE_DEVICES=0,1 LLAMA_CKPT_LAST_VERIFY=1 ./build-sub/bin/llama-server -m ~/models/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf -md ~/models/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf --spec-draft-n-max 2 -ngl 999 -fa on -sm tensor -b 2048 -ub 512 -np 1 -c 100000 --lazy-mode on --jinja --host 0.0.0.0 --port 8080
 ```
 
-Open `http://<machine>:8080`. The MTP drafter is
+Point any OpenAI-compatible client at `http://<machine>:8080`. The MTP drafter is
 [here](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/blob/38bb39ee97821de2c9009abb7e93950eec396e66/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf).
 
-The MI50s are passively cooled: give them plenty of air, or cap them at 120 W (`sudo rocm-smi --setpoweroverdrive 120`).
+The MI50s are passively cooled: give them plenty of air, or cap them at 150 W (`sudo rocm-smi --setpoweroverdrive 150`).
 
-Benchmarks, all options and how it works: [AI/README-AI.md](AI/README-AI.md).
+Benchmarks, all options, layer split and how it works: [AI/notes.md](AI/notes.md).
 
 MIT license.
