@@ -13030,6 +13030,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
             {GGML_TYPE_IQ2_XS, GGML_TYPE_Q2_0}, {GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ4_NL}, {GGML_TYPE_IQ3_XXS, GGML_TYPE_Q2_0}}) {
         test_cases.emplace_back(new test_moe_glu_pair(p[0], p[1], 2560, 320, 2560, 3, 512, 10, INFINITY));
     }
+    // and its shared expert per GPU at the 3-token verify (both down types)
+    test_cases.emplace_back(new test_shexp_dec(GGML_TYPE_IQ4_XS, GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, 2560, 320, 2560, 3));
+    test_cases.emplace_back(new test_shexp_dec(GGML_TYPE_Q4_K,   GGML_TYPE_IQ3_S, GGML_TYPE_Q2_0,   2560, 320, 2560, 3));
 
     // Qwen3.8 Flash-Next router (bf16 2560 x 512, softmax top 10), one token
     test_cases.emplace_back(new test_topk_moe({512, 1, 1, 1}, 10, true, false, GATING_FUNC_SOFTMAX, 0.0f, 2560));

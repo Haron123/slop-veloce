@@ -325,10 +325,18 @@ static __global__ void shexp_gu_dec(
 // one row per wave in 1024-thread blocks: h and its q8_1 copy are formed once per 16 rows, not once per 4 (with 256-thread
 // blocks that prologue, repeated by ~11 blocks per CU, cost ~4 us of the 15.4 us per call; now 11.7 us). Several rows per
 // wave were slower: each extra row adds a dependent round trip (2 rows 13.6 us, 3 rows 17.9 us)
+#ifndef SHEXP_DOWN_NT
 #define SHEXP_DOWN_NT 1024
+#endif
+// 2..4 tokens (the MTP verify): 512-thread blocks, twice the blocks (per-GPU 3-token down, gfx906: iq4_nl 10.9 -> 10.4 us,
+// q2_0 16.8 -> 15.4; 256 threads: 15.7 / 19.7). One row per wave either way, so the same sums. SHEXP_DOWN_NT_MULTI=1024: old
+#ifndef SHEXP_DOWN_NT_MULTI
+#define SHEXP_DOWN_NT_MULTI 512
+#endif
+#define SHEXP_DN_BT(MU) ((MU) ? SHEXP_DOWN_NT_MULTI : SHEXP_DOWN_NT)
 // DNB > 0: the down row's block count R/qk known at compile time (unrolled row dots, loads issued up front, the same sums)
 template <ggml_type td, bool MULTI, int DNB = 0>
-__launch_bounds__(SHEXP_DOWN_NT)
+__launch_bounds__(SHEXP_DN_BT(MULTI))
 static __global__ void shexp_down_dec(
         const char * __restrict__ Wd, const int64_t sd, const int M, const int R, const float * __restrict__ gu,
         const float * __restrict__ gdot, const float * __restrict__ moe, float * __restrict__ out,
@@ -343,7 +351,7 @@ static __global__ void shexp_down_dec(
     // shuffles, the same expression as the old per-expert loop (bit-identical). GGML_CUDA_SHEXP_DN_PF=0: the old loop
     float pe = 0.0f, pwt = 0.0f;
     {
-        const int r_pf = blockIdx.x*(SHEXP_DOWN_NT/WARP_SIZE) + wave;
+        const int r_pf = blockIdx.x*(SHEXP_DN_BT(MULTI)/WARP_SIZE) + wave;
         if (!MULTI && dn_pf && experts && r_pf < M && lane < n_used) {
             pe  = experts[(int64_t) lane*M + r_pf];
             pwt = ew[lane];
@@ -372,7 +380,7 @@ static __global__ void shexp_down_dec(
         }
     }
     __syncthreads();
-    const int r = blockIdx.x*(SHEXP_DOWN_NT/WARP_SIZE) + wave;
+    const int r = blockIdx.x*(SHEXP_DN_BT(MULTI)/WARP_SIZE) + wave;
     if (r >= M) {
         return;
     }
@@ -542,11 +550,12 @@ void ggml_cuda_shexp_dec(ggml_backend_cuda_context & ctx, const ggml_tensor * co
     CUDA_CHECK(cudaGetLastError());
 
     const size_t smem = (size_t) nt*(R/QK8_1)*sizeof(block_q8_1);
-    const int nb2 = (M + SHEXP_DOWN_NT/WARP_SIZE - 1)/(SHEXP_DOWN_NT/WARP_SIZE);
+    const int bt2 = SHEXP_DN_BT(nt > 1);
+    const int nb2 = (M + bt2/WARP_SIZE - 1)/(bt2/WARP_SIZE);
     static const int dn_pf = [] { const char * e = getenv("GGML_CUDA_SHEXP_DN_PF"); return e ? atoi(e) : 1; }();
     // GGML_CUDA_SHEXP_DN_U=0: the generic row loop in the down kernel
     static const bool dn_u_env = [] { const char * e = getenv("GGML_CUDA_SHEXP_DN_U"); return !e || atoi(e) != 0; }();
-#define SHEXP_DN3(TD, MU, NB) shexp_down_dec<TD, MU, NB><<<nb2, SHEXP_DOWN_NT, smem, stream>>>((const char *) wd->data, wd->nb[1], M, R, \
+#define SHEXP_DN3(TD, MU, NB) shexp_down_dec<TD, MU, NB><<<nb2, SHEXP_DN_BT(MU), smem, stream>>>((const char *) wd->data, wd->nb[1], M, R, \
         gu.get(), gdot, moe_c, add_c, experts, ew, n_used, nt | shexp_rs, (dn_pf && n_used <= WARP_SIZE) ? 1 : 0)
 #define SHEXP_DN(TD, MU) do { const int dnb = dn_u_env && R % ggml_cuda_type_traits<TD>::qk == 0 ? R/ggml_cuda_type_traits<TD>::qk : 0; \
         if (dnb == 10) SHEXP_DN3(TD, MU, 10); else if (dnb == 20) SHEXP_DN3(TD, MU, 20); else if (dnb == 40) SHEXP_DN3(TD, MU, 40); \
